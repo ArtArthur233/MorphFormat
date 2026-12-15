@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 /// How far ahead of the clock the decoder keeps each stream (seconds).
 const LEAD: f64 = 0.25;
 
+/// Sound older than the clock by more than this is skipped (seeks, the wall clock handing
+/// back to the sound). Below it, the gap is rounding of chunk times: every sample plays.
+const LATE: f64 = 0.01;
+
 /// How much further one stream may run ahead while the other catches up: files often store
 /// each stream in chunks of about a second. Bounds memory when a stream ends early.
 const MAX_SKEW: f64 = 1.0;
@@ -113,10 +117,15 @@ impl State {
             let Some((pts, chunk)) = self.audio.front() else {
                 break;
             };
-            if self.played == 0 && *pts < self.pos {
-                // Older than the clock (the start of a chunk at a seek): skip, never go back.
-                let late = ((self.pos - pts) * rate).ceil() as usize * channels;
-                self.played = late.min(chunk.len());
+            let late = self.pos - pts;
+            if self.played == 0 && late > LATE {
+                // Really older than the clock (after a seek, or the wall clock handing back).
+                let skip = (late * rate).ceil() as usize * channels;
+                if skip >= chunk.len() {
+                    self.audio.pop_front(); // all of it: the clock stays where it is
+                    continue;
+                }
+                self.played = skip;
             }
             let n = (chunk.len() - self.played).min(out.len() - i);
             for (o, v) in out[i..i + n].iter_mut().zip(&chunk[self.played..]) {
@@ -124,7 +133,8 @@ impl State {
             }
             i += n;
             self.played += n;
-            self.pos = pts + (self.played / channels) as f64 / rate;
+            // Never back: chunk times may be rounded (1 ms time bases) and overlap slightly.
+            self.pos = self.pos.max(pts + (self.played / channels) as f64 / rate);
             if self.played == chunk.len() {
                 self.audio.pop_front();
                 self.played = 0;
@@ -742,6 +752,64 @@ mod tests {
         assert!(heard, "the louder EQ was never heard");
         drop(tx);
         decoder.join().unwrap();
+    }
+
+    /// Plays `s` through callbacks of `frames` stereo frames until nothing is left.
+    fn play_all(s: &mut State, frames: usize, rate: f64) -> Vec<f32> {
+        let (mut played, mut last) = (Vec::new(), s.clock());
+        while !s.audio.is_empty() {
+            let mut out = vec![9.0f32; frames * 2];
+            s.play_into(&mut out, 2, rate);
+            assert!(
+                s.clock() >= last,
+                "clock went back from {last} to {}",
+                s.clock()
+            );
+            last = s.clock();
+            played.extend(out);
+        }
+        played
+    }
+
+    #[test]
+    fn chunk_times_rounded_to_the_millisecond_lose_no_sample() {
+        let rate = 48_000.0;
+        let mut s = State {
+            audio_out: true,
+            ..State::default()
+        };
+        // 1024 frames each. The 2nd starts exactly where the 1st ends, but `pts + frames / rate`
+        // may differ from it by a rounding step; the 3rd starts 1 ms before the 2nd ends, as
+        // with a 1 ms time base (MKV, WebM).
+        s.audio.push_back((3072.0 / rate, vec![0.25; 2048]));
+        s.audio.push_back((4096.0 / rate, vec![0.5; 2048]));
+        s.audio.push_back((5120.0 / rate - 0.001, vec![0.75; 2048]));
+        s.set_playing(true);
+        let played = play_all(&mut s, 7, rate);
+        let sound: Vec<f32> = played.into_iter().filter(|&v| v != 0.0).collect();
+        assert_eq!(sound.len(), 3 * 2048, "every sample plays");
+        assert!(sound[..2048].iter().all(|&v| v == 0.25));
+        assert!(sound[2048..4096].iter().all(|&v| v == 0.5));
+        assert!(sound[4096..].iter().all(|&v| v == 0.75));
+    }
+
+    #[test]
+    fn really_late_sound_is_skipped_without_moving_the_clock_back() {
+        let rate = 1000.0;
+        let mut s = State {
+            audio_out: true,
+            ..State::default()
+        };
+        s.reset(1.0); // e.g. a seek to 1 s
+        s.audio.push_back((0.5, vec![0.1; 200])); // 0.5-0.6 s: all late, dropped
+        s.audio.push_back((0.75, vec![0.2; 600])); // 0.75-1.05 s: its first 250 ms skipped
+        s.audio.push_back((1.05, vec![0.3; 20]));
+        s.set_playing(true);
+        let played = play_all(&mut s, 5, rate);
+        let sound: Vec<f32> = played.into_iter().filter(|&v| v != 0.0).collect();
+        assert_eq!(sound.len(), 100 + 20);
+        assert!(sound[..100].iter().all(|&v| v == 0.2));
+        assert!((s.clock() - 1.06).abs() < 1e-9);
     }
 
     #[test]
