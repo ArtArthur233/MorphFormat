@@ -2,7 +2,7 @@
 
 Mis à jour le 2026-12-15.
 
-**État : v0.1.0 publiée sur GitHub (release `v0.1.0`, installeur seul) ; CI GitHub Actions en place. En cours : extraction audio (vidéo → audio, audio → audio).** Pour produire l'installeur : `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` (sortie dans `dist\`).
+**État : v0.1.0 publiée sur GitHub (release `v0.1.0`, installeur seul) ; CI GitHub Actions en place. v0.2 sur `main` (non publiée) : conversion audio (vidéo → audio, audio → audio).** Pour produire l'installeur : `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` (sortie dans `dist\`).
 
 Terminées : 12 / 12 · En cours : 0
 
@@ -28,15 +28,20 @@ Terminées : 12 / 12 · En cours : 0
 - `cargo build -p morph-app --features heic,video` : OK.
 - FFmpeg compilé en LGPL (`--disable-libx264 --disable-libx265`, sans `--enable-gpl` ni `--enable-nonfree`).
 
-## En cours (v0.2)
+## v0.2 (sur `main`, non publiée)
 
 | # | Tâche | Dépend de | État |
 |---|---|---|---|
-| T13 | Recompiler les dépendances natives (FFmpeg LGPL, libheif) dans `../morph-deps` sur ce PC | — | En cours |
-| T14 | Audio : vidéo → M4A/Opus, fichiers audio (MP3, WAV, FLAC, OGG, Opus, M4A, AAC) → M4A/Opus, débit = celui de la source | — | En cours |
+| T13 | Recompiler les dépendances natives dans `../morph-deps` : FFmpeg 9.0.2 LGPL + libmp3lame, libheif 1.23.7 ; FFmpeg figé en 9.0.2 dans `vcpkg.json` | — | Terminée (`08a5042`, `f554825`) |
+| T14 | Audio : vidéos et fichiers audio (MP3, WAV, FLAC, OGG, Opus, M4A, AAC) → M4A (AAC), Opus, MP3, WAV, FLAC ; débit = celui de la source, plafonné (320 k AAC/MP3, 256 k Opus) ; WAV/FLAC gardent la fréquence de la source | — | Terminée (`1e450bc`) |
+
+Vérification (2026-12-15, sur `main`) : `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo test -p morph-core -p morph-app` avec `heic,video` (dont 14 tests de conversion vidéo/audio), `cargo build -p morph-app --features heic,video` : OK.
 
 ## Reste à faire (toi)
 
+- Ouvrir l'appli et tester l'audio à la main (listes « Video format » / « Audio format », MP3/WAV/FLAC).
+- **Option 2 :** zipper `morph-deps` et le joindre à une release GitHub dédiée (ex. `deps-2026-12`), avec une étape « télécharger au lieu de compiler » dans la doc. Claude prépare le zip et la doc ; la publication attend ton feu vert.
+- Publier la v0.2 (version, installeur, release) quand tu le décides.
 - Tester H.264 sous macOS et Linux (VAAPI non testé).
 - Vérifier les marques déposées pour le nom.
 
@@ -68,3 +73,5 @@ Terminées : 12 / 12 · En cours : 0
 - 2026-11-08 — Release `v0.1.0` publiée sur GitHub (installeur NSIS). Les changements « non commités » ci-dessus font partie du commit `59a8c39` (historique réécrit).
 - 2026-11-10 — `morph-deps` cherché à côté du dossier du dépôt (`0e61d42`). CI GitHub Actions : fmt, clippy, tests, build par défaut (`5f986d7`).
 - 2026-12-15 — Reprise. `morph-deps` absent de ce PC : T13 lancée. T14 (audio) lancée.
+- 2026-12-15 — T13 : vcpkg recompilé sur ce PC (15 Go de RAM : `VCPKG_MAX_CONCURRENCY=3`, release seule). FFmpeg 9.1 de vcpkg incompatible avec `ffmpeg-sys-next` 9.0 → FFmpeg figé en 9.0.2 (`f554825`). MP3 ajouté (libmp3lame, LGPL, `07dfb5e`).
+- 2026-12-15 — T14 intégrée sur `main` (`1e450bc`) : 5 formats audio, documents de licence LAME. Vérification complète OK.
