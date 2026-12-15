@@ -16,9 +16,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How far ahead of the clock the decoder runs (seconds): bounds memory, and how long an
-/// equalizer change takes to be heard.
+/// How far ahead of the clock the decoder keeps each stream (seconds).
 const LEAD: f64 = 0.25;
+
+/// How much further one stream may run ahead while the other catches up: files often store
+/// each stream in chunks of about a second. Bounds memory when a stream ends early.
+const MAX_SKEW: f64 = 1.0;
 
 struct Frame {
     pts: f64,
@@ -110,6 +113,11 @@ impl State {
             let Some((pts, chunk)) = self.audio.front() else {
                 break;
             };
+            if self.played == 0 && *pts < self.pos {
+                // Older than the clock (the start of a chunk at a seek): skip, never go back.
+                let late = ((self.pos - pts) * rate).ceil() as usize * channels;
+                self.played = late.min(chunk.len());
+            }
             let n = (chunk.len() - self.played).min(out.len() - i);
             for (o, v) in out[i..i + n].iter_mut().zip(&chunk[self.played..]) {
                 *o = T::from_sample_(*v);
@@ -542,20 +550,33 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 let mut s = lock(&on_error);
                 s.audio_out = false;
                 s.device_lost = true;
+                s.audio.clear(); // nothing plays it any more: the end must still be reached
+                s.played = 0;
             }
         },
         None,
     )
 }
 
-/// Decoder thread: keeps `LEAD` seconds decoded ahead of the clock, applies seeks and
-/// equalizer changes, and ends when the player drops its channel.
+/// Decoder thread: keeps each stream decoded `LEAD` seconds ahead of the clock, applies
+/// seeks and equalizer changes, and ends when the player drops its channel.
 fn decode(mut preview: Preview, state: &Mutex<State>, rx: &Receiver<Cmd>, ctx: &egui::Context) {
-    let mut ahead = f64::NEG_INFINITY; // time of the last chunk decoded
+    let has_video = preview.info().has_video;
+    // Time decoded so far in each stream.
+    let (mut audio_at, mut video_at) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     loop {
         let wait = {
             let mut s = lock(state);
-            s.idle = s.eof || ahead > s.clock() + LEAD;
+            let target = s.clock() + LEAD;
+            // The sound counts when it is heard, or when it is all there is (to reach the end).
+            let audio = s.audio_out || !has_video;
+            let behind = (audio && audio_at < target) || (has_video && video_at < target);
+            let lead = match (audio, has_video) {
+                (true, true) => audio_at.max(video_at),
+                (true, false) => audio_at,
+                _ => video_at,
+            };
+            s.idle = s.eof || !behind || lead > target + MAX_SKEW;
             s.update_clock();
             s.idle
         };
@@ -582,10 +603,20 @@ fn decode(mut preview: Preview, state: &Mutex<State>, rx: &Receiver<Cmd>, ctx: &
                 }
             }
             let mut r = eq.map_or(Ok(()), |e| preview.set_equalizer(e));
+            let seek = {
+                let mut s = lock(state);
+                let now = s.clock();
+                // Sound decoded far ahead (long chunks) has the old EQ: decode it again.
+                let stale = eq.is_some() && s.audio_out && audio_at > now + 2.0 * LEAD;
+                let seek = seek.or(stale.then_some(now));
+                if let Some(t) = seek {
+                    s.reset(t); // drops what was decoded before; only this thread adds to it
+                }
+                seek
+            };
             if let Some(t) = seek {
+                (audio_at, video_at) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
                 r = r.and_then(|()| preview.seek(t));
-                ahead = f64::NEG_INFINITY;
-                lock(state).reset(t); // drops what was decoded before the seek
             }
             if let Err(e) = r {
                 lock(state).error = Some(e.to_string());
@@ -604,7 +635,7 @@ fn decode(mut preview: Preview, state: &Mutex<State>, rx: &Receiver<Cmd>, ctx: &
                 height,
                 rgba,
             })) => {
-                ahead = ahead.max(pts_secs);
+                video_at = video_at.max(pts_secs);
                 s.video.push_back(Frame {
                     pts: pts_secs,
                     size: [width as usize, height as usize],
@@ -618,7 +649,7 @@ fn decode(mut preview: Preview, state: &Mutex<State>, rx: &Receiver<Cmd>, ctx: &
                 ctx.request_repaint();
             }
             Ok(Some(Chunk::Audio { pts_secs, samples })) => {
-                ahead = ahead.max(pts_secs);
+                audio_at = audio_at.max(pts_secs);
                 if s.audio_out {
                     s.audio.push_back((pts_secs, samples));
                 }
@@ -650,6 +681,67 @@ mod tests {
             labels,
             ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
         );
+    }
+
+    /// The real decoder thread, a simulated device pulling 10 ms of sound per step and the
+    /// UI's frame pick, on a file muxed in long chunks per stream (video 0-1 s, audio 0-2 s,
+    /// video 1-2 s, ...): a first picture while paused, then the sound never runs dry, the
+    /// clock never goes back, the picture keeps up, and a new EQ is heard within 0.3 s.
+    #[test]
+    fn chunk_interleaved_file_stays_in_sync() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chunked.mp4");
+        let rate = 48_000;
+        let preview = Preview::open(&path, rate, 2).unwrap();
+        let state = Arc::new(Mutex::new(State {
+            audio_out: true,
+            show_next: true,
+            ..State::default()
+        }));
+        let (tx, rx) = channel();
+        let st = state.clone();
+        let ctx = egui::Context::default();
+        let decoder = std::thread::spawn(move || decode(preview, &st, &rx, &ctx));
+        std::thread::sleep(Duration::from_millis(300));
+        let first = lock(&state).video.front().map(|f| f.pts);
+        assert!(first.is_some_and(|t| t < 0.05), "first picture: {first:?}");
+        lock(&state).set_playing(true);
+        let mut out = vec![0.0f32; 960]; // 10 ms of stereo at 48 kHz
+        let (mut last, mut shown) = (0.0, 0.0);
+        let (mut eq_sent, mut heard) = (None, false);
+        for step in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            let mut s = lock(&state);
+            s.play_into(&mut out, 2, f64::from(rate));
+            let now = s.clock();
+            assert!(now >= last - 1e-6, "clock went back from {last} to {now}");
+            assert!(s.since.is_none(), "sound ran dry at {now}");
+            last = now;
+            while s.video.front().is_some_and(|f| f.pts <= now) {
+                shown = s.video.pop_front().map_or(shown, |f| f.pts);
+            }
+            assert!(
+                now - shown < 0.1,
+                "picture at {shown} lags the sound at {now}"
+            );
+            // Past 1.1 s the sound is decoded up to 2 s: a louder EQ must not wait for it.
+            if now > 1.1 && eq_sent.is_none() {
+                let loud = Equalizer {
+                    gains_db: [12.0; 10],
+                    volume_db: 0.0,
+                };
+                tx.send(Cmd::Eq(loud)).unwrap();
+                eq_sent = Some(step);
+            }
+            let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            if let Some(sent) = eq_sent.filter(|_| !heard && peak > 0.3) {
+                assert!(step - sent <= 30, "EQ heard {} steps late", step - sent);
+                heard = true;
+            }
+        }
+        assert!(last > 1.5, "the sound drives the clock: reached {last}");
+        assert!(heard, "the louder EQ was never heard");
+        drop(tx);
+        decoder.join().unwrap();
     }
 
     #[test]

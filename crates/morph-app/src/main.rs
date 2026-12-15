@@ -607,10 +607,12 @@ impl App {
                     egui::Sense::hover()
                 };
                 let row = ui.scope_builder(egui::UiBuilder::new().sense(sense), |ui| {
-                    let hovered = previewable && ui.response().hovered();
+                    let r = ui.response();
                     let stroke = if selected == Some(item.id) {
                         egui::Stroke::new(2.0, ACCENT)
-                    } else if hovered {
+                    } else if previewable && r.has_focus() {
+                        egui::Stroke::new(1.5, p.text) // keyboard focus
+                    } else if previewable && r.hovered() {
                         egui::Stroke::new(1.0, p.border_strong)
                     } else {
                         egui::Stroke::new(1.0, p.border)
@@ -727,14 +729,23 @@ impl App {
         }
     }
 
-    /// The preview panel above the list, closed when its file leaves the list.
+    /// Stops the player whose file left the list (removed, cleared, even the last one).
+    #[cfg(feature = "video")]
+    fn drop_gone_player(&mut self) {
+        if let Some(id) = self.preview_id() {
+            if !self.queue.items.iter().any(|i| i.id == id) {
+                self.player = None;
+            }
+        }
+    }
+
+    /// The preview panel above the list.
     #[cfg(feature = "video")]
     fn player_ui(&mut self, ui: &mut egui::Ui) {
         let Some(player) = &mut self.player else {
             return;
         };
         let Some(item) = self.queue.items.iter_mut().find(|i| i.id == player.id) else {
-            self.player = None;
             return;
         };
         let target = self.settings.target(item.kind);
@@ -1133,6 +1144,8 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(p.central).inner_margin(16))
             .show(ui, |ui| self.queue_ui(ui));
+        #[cfg(feature = "video")]
+        self.drop_gone_player();
 
         if hovering {
             let rect = ctx.content_rect();
@@ -1166,4 +1179,25 @@ fn open_folder(dir: &std::path::Path) {
         "xdg-open"
     };
     let _ = std::process::Command::new(opener).arg(dir).spawn();
+}
+
+#[cfg(all(test, feature = "video"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_the_previewed_file_stops_its_player() {
+        let clip =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chunked.mp4");
+        let mut app = App::default();
+        app.add(vec![clip]);
+        let id = app.queue.items[0].id;
+        app.open_player(id, &egui::Context::default());
+        assert_eq!(app.preview_id(), Some(id), "{}", app.notice);
+        app.drop_gone_player();
+        assert_eq!(app.preview_id(), Some(id)); // still listed: kept
+        app.queue.remove(id); // the list is now empty
+        app.drop_gone_player();
+        assert!(app.player.is_none());
+    }
 }
