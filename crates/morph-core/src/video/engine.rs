@@ -1,6 +1,7 @@
-//! FFmpeg pipelines: transcode to WebM (VP9 / AV1 + Opus), MP4 (system H.264 + AAC) and GIF; remux to Matroska.
+//! FFmpeg pipelines: transcode to WebM (VP9 / AV1 + Opus), MP4 (system H.264 + AAC) and GIF; remux to Matroska;
+//! audio only to M4A (AAC) and Opus.
 
-use crate::{Error, Job, Metadata, OutputFormat, Resize, Result, VideoFormat};
+use crate::{AudioFormat, Error, Job, Metadata, OutputFormat, Resize, Result, VideoFormat};
 use ffmpeg::{
     codec, decoder, encoder, ffi, filter, format, frame, media, picture, ChannelLayout, Dictionary,
     Packet, Rational,
@@ -266,8 +267,15 @@ fn init() {
 }
 
 pub fn convert(job: &Job, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<()> {
-    let OutputFormat::Video(fmt) = job.format else {
-        return Err(Error::Unsupported("not a video format".into()));
+    let fmt = match job.format {
+        OutputFormat::Video(f) => f,
+        OutputFormat::Audio(f) => {
+            init();
+            return in_temp(job, progress, |tmp| {
+                run_audio(job, f, tmp, progress, cancel)
+            });
+        }
+        OutputFormat::Image(_) => return Err(Error::Unsupported("not a video format".into())),
     };
     if fmt == VideoFormat::Mp4H264 && !h264_available() {
         return Err(Error::Unsupported(
@@ -282,15 +290,19 @@ pub fn convert(job: &Job, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result
         },
     };
     init();
+    in_temp(job, progress, |tmp| {
+        run(job, spec.as_ref(), container, tmp, progress, cancel)
+    })
+}
 
-    // Written next to the target and renamed on success, so no partial output survives.
+/// Runs `work` on a temp file next to the target, renamed on success, so no partial output survives.
+fn in_temp(job: &Job, progress: &dyn Fn(f32), work: impl FnOnce(&Path) -> Run<()>) -> Result<()> {
     let mut tmp = job.output.clone().into_os_string();
     tmp.push(".morph-part");
     let tmp = PathBuf::from(tmp);
     let _cleanup = Cleanup(&tmp);
 
-    let done = run(job, spec.as_ref(), container, &tmp, progress, cancel);
-    match done {
+    match work(&tmp) {
         Ok(()) => {
             std::fs::rename(&tmp, &job.output)?;
             progress(1.0);
@@ -325,12 +337,7 @@ fn run(
         octx.set_metadata(ictx.metadata().to_owned());
     }
     let total = ictx.duration();
-    let report = |pts: Option<i64>, tb: Rational| {
-        if let (Some(pts), true) = (pts, total > 0) {
-            let secs = pts as f64 * f64::from(tb.numerator()) / f64::from(tb.denominator().max(1));
-            progress((secs * 1e6 / total as f64).clamp(0.0, 0.99) as f32);
-        }
-    };
+    let report = |pts, tb| report_progress(progress, total, pts, tb);
 
     let vidx = ictx
         .streams()
@@ -346,6 +353,104 @@ fn run(
         None => remux(&mut ictx, &mut octx, vidx, aidx, cancel, &report),
         Some(spec) => transcode(job, spec, &mut ictx, &mut octx, vidx, aidx, cancel, &report),
     }
+}
+
+/// Reports the position `pts` (in `tb`) against the input duration `total` (in µs).
+fn report_progress(progress: &dyn Fn(f32), total: i64, pts: Option<i64>, tb: Rational) {
+    if let (Some(pts), true) = (pts, total > 0) {
+        let secs = pts as f64 * f64::from(tb.numerator()) / f64::from(tb.denominator().max(1));
+        progress((secs * 1e6 / total as f64).clamp(0.0, 0.99) as f32);
+    }
+}
+
+/// Encoder bitrate ceilings (bit/s) of the audio-only outputs.
+const AAC_MAX: usize = 320_000;
+const OPUS_MAX: usize = 256_000;
+
+/// Audio-only bitrate: the source's, capped at `ceiling`; the ceiling when unknown (0) or lossless.
+fn audio_only_bit_rate(source: usize, lossless: bool, ceiling: usize) -> usize {
+    if source == 0 || lossless {
+        ceiling
+    } else {
+        source.min(ceiling)
+    }
+}
+
+/// Audio only: the best audio stream of the input, re-encoded to AAC (.m4a) or Opus (.opus).
+fn run_audio(
+    job: &Job,
+    fmt: AudioFormat,
+    tmp: &Path,
+    progress: &dyn Fn(f32),
+    cancel: &AtomicBool,
+) -> Run<()> {
+    let (container, encoder, ceiling, mux_opts): (_, _, _, &[(&str, &str)]) = match fmt {
+        AudioFormat::M4aAac => ("ipod", "aac", AAC_MAX, &[("movflags", "+faststart")]),
+        AudioFormat::Opus => ("opus", "libopus", OPUS_MAX, &[]),
+    };
+    let mut ictx = format::input(&job.input)?;
+    let aidx = ictx
+        .streams()
+        .best(media::Type::Audio)
+        .map(|s| s.index())
+        .ok_or_else(|| Stop::Msg("this file has no audio track".into()))?;
+    let mut octx = format::output_as(tmp, container)?;
+    let mut a = audio_lane(&ictx, &mut octx, aidx, encoder, Some(ceiling))?;
+    if job.options.metadata == Metadata::Keep {
+        // Ogg inputs keep their tags on the stream, the others on the file.
+        let mut md = ictx.metadata().to_owned();
+        if let Some(s) = ictx.stream(aidx) {
+            for (k, v) in s.metadata().iter() {
+                md.set(k, v);
+            }
+        }
+        if fmt == AudioFormat::Opus {
+            // The Ogg muxer writes its comment header from the stream's tags only.
+            if let Some(mut s) = octx.stream_mut(a.out_idx) {
+                s.set_metadata(md.clone());
+            }
+        }
+        octx.set_metadata(md);
+    }
+    let mut mux = Dictionary::new();
+    for (k, v) in mux_opts {
+        mux.set(k, v);
+    }
+    octx.write_header_with(mux)?;
+    a.out_tb = octx
+        .stream(a.out_idx)
+        .ok_or(ffmpeg::Error::StreamNotFound)?
+        .time_base();
+
+    let total = ictx.duration();
+    for (stream, packet) in ictx.packets() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
+        if stream.index() == aidx {
+            report_progress(progress, total, packet.pts().or(packet.dts()), a.in_tb);
+            a.dec.send_packet(&packet)?;
+            pump_audio(&mut a, &mut octx, cancel)?;
+        }
+    }
+    finish_audio(&mut a, &mut octx, cancel)?;
+    octx.write_trailer()?;
+    Ok(())
+}
+
+/// Flushes the decoder, filter graph and encoder of an audio lane.
+fn finish_audio(a: &mut ALane, octx: &mut format::context::Output, cancel: &AtomicBool) -> Run<()> {
+    a.dec.send_eof()?;
+    pump_audio(a, octx, cancel)?;
+    a.graph
+        .get("in")
+        .ok_or(ffmpeg::Error::FilterNotFound)?
+        .source()
+        .flush()?;
+    drain_audio(a, octx)?;
+    a.enc.send_eof()?;
+    let (i, f, t) = (a.out_idx, a.enc_tb(), a.out_tb);
+    write_packets(|p| a.enc.receive_packet(p).is_ok(), i, octx, f, t)
 }
 
 fn remux(
@@ -419,8 +524,10 @@ fn transcode(
 ) -> Run<()> {
     let opts = &job.options;
     let mut v = video_lane(ictx, octx, vidx, spec, opts)?;
-    let aidx = aidx.filter(|_| spec.audio_encoder.is_some());
-    let mut a = aidx.map(|i| audio_lane(ictx, octx, i, spec)).transpose()?;
+    let mut a = aidx
+        .zip(spec.audio_encoder)
+        .map(|(i, enc)| audio_lane(ictx, octx, i, enc, None))
+        .transpose()?;
     let mut mux = Dictionary::new();
     for (k, v) in spec.mux_opts {
         mux.set(k, v);
@@ -466,19 +573,7 @@ fn transcode(
         write_packets(|p| v.enc.receive_packet(p).is_ok(), i, octx, f, t)?;
     }
     if let Some(a) = a.as_mut() {
-        a.dec.send_eof()?;
-        pump_audio(a, octx, cancel)?;
-        a.graph
-            .get("in")
-            .ok_or(ffmpeg::Error::FilterNotFound)?
-            .source()
-            .flush()?;
-        drain_audio(a, octx)?;
-        a.enc.send_eof()?;
-        {
-            let (i, f, t) = (a.out_idx, a.enc_tb(), a.out_tb);
-            write_packets(|p| a.enc.receive_packet(p).is_ok(), i, octx, f, t)?;
-        }
+        finish_audio(a, octx, cancel)?;
     }
     octx.write_trailer()?;
     Ok(())
@@ -644,11 +739,13 @@ fn attach_vaapi_device(graph: &mut filter::Graph) -> Run<()> {
     Ok(())
 }
 
+/// `ceiling`: audio-only output, the bitrate follows the source up to it; `None`: fixed video rates.
 fn audio_lane(
     ictx: &format::context::Input,
     octx: &mut format::context::Output,
     idx: usize,
-    spec: &Spec,
+    name: &str,
+    ceiling: Option<usize>,
 ) -> Run<ALane> {
     let ist = ictx.stream(idx).ok_or(ffmpeg::Error::StreamNotFound)?;
     let in_tb = ist.time_base();
@@ -661,13 +758,16 @@ fn audio_lane(
         ChannelLayout::default(i32::from(dec.channels()))
     };
     // Mono stays mono, everything else is mixed down to stereo. Native AAC wants planar float.
-    let aac = spec.audio_encoder == Some("aac");
-    let (layout, lname, kbps) = match (in_layout.channels() == 1, aac) {
+    let aac = name == "aac";
+    let (layout, lname, mut kbps) = match (in_layout.channels() == 1, aac) {
         (true, false) => (ChannelLayout::MONO, "mono", 64_000),
         (true, true) => (ChannelLayout::MONO, "mono", 96_000),
         (false, false) => (ChannelLayout::STEREO, "stereo", 96_000),
         (false, true) => (ChannelLayout::STEREO, "stereo", 128_000),
     };
+    if let Some(ceiling) = ceiling {
+        kbps = audio_only_bit_rate(dec.bit_rate(), is_lossless(dec.id()), ceiling);
+    }
     let (sfmt, sample) = if aac {
         ("fltp", format::Sample::F32(format::sample::Type::Planar))
     } else {
@@ -698,7 +798,6 @@ fn audio_lane(
     ))?;
     graph.validate()?;
 
-    let name = spec.audio_encoder.ok_or(ffmpeg::Error::EncoderNotFound)?;
     let codec = encoder::find_by_name(name)
         .ok_or_else(|| Stop::Msg(format!("encoder {name} missing from this FFmpeg build")))?;
     let global = global_header(octx);
@@ -730,6 +829,13 @@ fn audio_lane(
         enc,
         out_tb: Rational(1, 1),
     })
+}
+
+/// True for lossless codecs (FLAC, PCM/WAV, ALAC...), whose bitrate says nothing about quality.
+fn is_lossless(id: codec::Id) -> bool {
+    let d = unsafe { ffi::avcodec_descriptor_get(id.into()) };
+    // SAFETY: descriptors are static FFmpeg data; null for unknown ids.
+    !d.is_null() && unsafe { (*d).props } & ffi::AV_CODEC_PROP_LOSSLESS != 0
 }
 
 fn write_packets(
@@ -826,6 +932,17 @@ fn drain_audio(a: &mut ALane, octx: &mut format::context::Output) -> Run<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_only_bit_rate_follows_source_up_to_ceiling() {
+        assert_eq!(audio_only_bit_rate(128_000, false, AAC_MAX), 128_000);
+        assert_eq!(audio_only_bit_rate(448_000, false, AAC_MAX), AAC_MAX);
+        assert_eq!(audio_only_bit_rate(320_000, false, OPUS_MAX), OPUS_MAX);
+        assert_eq!(audio_only_bit_rate(0, false, OPUS_MAX), OPUS_MAX);
+        assert_eq!(audio_only_bit_rate(96_000, true, AAC_MAX), AAC_MAX);
+        assert!(is_lossless(codec::Id::FLAC) && is_lossless(codec::Id::PCM_S16LE));
+        assert!(!is_lossless(codec::Id::MP3) && !is_lossless(codec::Id::AAC));
+    }
 
     #[test]
     fn crf_follows_quality() {

@@ -49,11 +49,29 @@ impl VideoFormat {
     }
 }
 
-/// A target format, image or video.
+/// Audio-only output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioFormat {
+    M4aAac,
+    Opus,
+}
+
+impl AudioFormat {
+    /// File extension used for outputs, without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::M4aAac => "m4a",
+            Self::Opus => "opus",
+        }
+    }
+}
+
+/// A target format: image, video or audio only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputFormat {
     Image(ImageFormat),
     Video(VideoFormat),
+    Audio(AudioFormat),
 }
 
 impl OutputFormat {
@@ -62,6 +80,7 @@ impl OutputFormat {
         match self {
             Self::Image(f) => f.extension(),
             Self::Video(f) => f.extension(),
+            Self::Audio(f) => f.extension(),
         }
     }
 }
@@ -71,6 +90,7 @@ impl OutputFormat {
 pub enum InputKind {
     Image(ImageFormat),
     Video,
+    Audio,
 }
 
 /// How to resize the picture.

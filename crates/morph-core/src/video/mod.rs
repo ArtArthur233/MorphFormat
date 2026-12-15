@@ -1,4 +1,4 @@
-//! Video engine (FFmpeg through `ffmpeg-next`, feature `video`).
+//! Video and audio engine (FFmpeg through `ffmpeg-next`, feature `video`).
 //!
 //! FFmpeg is linked dynamically and must be an LGPL build (see `docs/build-ffmpeg.md`).
 
@@ -8,13 +8,13 @@ mod engine;
 use crate::{Job, Result};
 use std::sync::atomic::AtomicBool;
 
-/// Converts a video job; FFmpeg does the decoding, encoding and muxing.
+/// Converts a video or audio job; FFmpeg does the decoding, encoding and muxing.
 #[cfg(feature = "video")]
 pub fn convert(job: &Job, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<()> {
     engine::convert(job, progress, cancel)
 }
 
-/// Converts a video job; this build has no `video` feature.
+/// Converts a video or audio job; this build has no `video` feature.
 #[cfg(not(feature = "video"))]
 pub fn convert(_job: &Job, _progress: &dyn Fn(f32), _cancel: &AtomicBool) -> Result<()> {
     Err(crate::Error::FeatureDisabled("video"))

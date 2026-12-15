@@ -187,7 +187,9 @@ pub fn convert(job: &Job, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result
                 true,
             )
         }
-        InputKind::Video => return Err(Error::Unsupported("video input".into())),
+        InputKind::Video | InputKind::Audio => {
+            return Err(Error::Unsupported("not an image input".into()))
+        }
     };
     progress(0.3);
     check(cancel)?;
