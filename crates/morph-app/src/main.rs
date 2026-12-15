@@ -607,6 +607,8 @@ impl App {
                     egui::Sense::hover()
                 };
                 let row = ui.scope_builder(egui::UiBuilder::new().sense(sense), |ui| {
+                    // Selectable labels would take the click: the whole row opens the preview.
+                    ui.style_mut().interaction.selectable_labels = false;
                     let r = ui.response();
                     let stroke = if selected == Some(item.id) {
                         egui::Stroke::new(2.0, ACCENT)
