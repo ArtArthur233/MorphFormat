@@ -3,8 +3,9 @@
 
 use ffmpeg::{codec, encoder, filter, format, frame, media, Dictionary, Packet, Rational};
 use ffmpeg_next as ffmpeg;
+use morph_core::video::preview::{Chunk, Preview};
 use morph_core::{
-    convert, detect_input, AudioFormat, ConvertOptions, Error, InputKind, Job, Metadata,
+    convert, detect_input, AudioFormat, ConvertOptions, Equalizer, Error, InputKind, Job, Metadata,
     OutputFormat, Resize, VideoFormat,
 };
 use std::path::Path;
@@ -624,4 +625,234 @@ fn audio_progress_and_cancel() {
         assert!(!out.exists());
     }
     no_leftovers(dir.path());
+}
+
+/// RMS of the whole audio track of `p`, decoded by the preview (mono, 48 kHz) with `eq` applied.
+fn audio_rms(p: &Path, eq: Equalizer) -> f64 {
+    let mut pv = Preview::open(p, 48_000, 1).unwrap();
+    pv.set_equalizer(eq).unwrap();
+    let (mut sum, mut n) = (0.0, 0usize);
+    while let Some(c) = pv.next().unwrap() {
+        if let Chunk::Audio { samples, .. } = c {
+            sum += samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
+            n += samples.len();
+        }
+    }
+    assert!(n > 40_000, "{p:?}: only {n} samples");
+    (sum / n as f64).sqrt()
+}
+
+/// +12 dB on the 500 Hz band, around the clips' 440 Hz tone.
+fn boost() -> Equalizer {
+    let mut e = Equalizer::default();
+    e.gains_db[4] = 12.0;
+    e
+}
+
+fn with_eq(equalizer: Equalizer) -> ConvertOptions {
+    ConvertOptions {
+        equalizer,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn equalizer_changes_the_output_audio_and_flat_leaves_it() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let flat = Equalizer::default();
+    let wav = dir.path().join("in.wav");
+    make_media(&wav, None, Some(("pcm_s16le", 48_000)), false);
+    let source = audio_rms(&wav, flat);
+
+    let out = dir.path().join("flat.wav");
+    run(&audio_job(&wav, &out, AudioFormat::Wav, with_eq(flat))).unwrap();
+    assert!((audio_rms(&out, flat) / source - 1.0).abs() < 1e-4);
+
+    let out = dir.path().join("eq.wav");
+    run(&audio_job(&wav, &out, AudioFormat::Wav, with_eq(boost()))).unwrap();
+    let boosted = audio_rms(&out, flat);
+    assert!(boosted / source > 2.5, "{boosted} vs {source}");
+    // The preview with the same equalizer sounds like the output.
+    let previewed = audio_rms(&wav, boost());
+    assert!(
+        (previewed / boosted - 1.0).abs() < 0.02,
+        "{previewed} vs {boosted}"
+    );
+    // +24 dB on a -18 dBFS tone would reach 2.0: the limiter keeps it under full scale.
+    // (Stereo as the source: a mono downmix after the limiter may sum both channels.)
+    let loud = Equalizer {
+        gains_db: [12.0; 10],
+        volume_db: 12.0,
+    };
+    let mut pv = Preview::open(&wav, 48_000, 2).unwrap();
+    pv.set_equalizer(loud).unwrap();
+    let mut peak = 0.0f32;
+    while let Some(c) = pv.next().unwrap() {
+        if let Chunk::Audio { samples, .. } = c {
+            peak = samples.iter().fold(peak, |m, s| m.max(s.abs()));
+        }
+    }
+    assert!((0.5..=1.0).contains(&peak), "{peak}");
+
+    // Video outputs carry the equalized audio too.
+    let clip = dir.path().join("in.mp4");
+    make_clip(&clip, "mpeg4", "aac", false);
+    let rms = |eq, name: &str| {
+        let out = dir.path().join(name);
+        run(&job(&clip, &out, VideoFormat::WebmVp9, with_eq(eq))).unwrap();
+        audio_rms(&out, flat)
+    };
+    let (plain, eq) = (rms(flat, "flat.webm"), rms(boost(), "eq.webm"));
+    assert!(eq / plain > 2.5, "{eq} vs {plain}");
+}
+
+#[test]
+fn mkv_remux_with_equalizer_copies_video_and_reencodes_audio() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.mp4");
+    make_clip(&input, "mpeg4", "aac", false);
+    let flat = dir.path().join("flat.mkv");
+    run(&job(
+        &input,
+        &flat,
+        VideoFormat::MkvRemux,
+        with_eq(Equalizer::default()),
+    ))
+    .unwrap();
+    assert_eq!(probe(&flat).audio, Some(codec::Id::AAC));
+    let out = dir.path().join("eq.mkv");
+    run(&job(&input, &out, VideoFormat::MkvRemux, with_eq(boost()))).unwrap();
+    let i = probe(&out);
+    assert!(i.container.contains("matroska"));
+    assert_eq!(i.video, (codec::Id::MPEG4, 320, 240));
+    assert_eq!(i.audio, Some(codec::Id::OPUS));
+    let (eq, plain) = (
+        audio_rms(&out, Equalizer::default()),
+        audio_rms(&flat, Equalizer::default()),
+    );
+    assert!(eq / plain > 2.5, "{eq} vs {plain}");
+}
+
+#[test]
+fn preview_decodes_seeks_and_equalizes() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.mkv");
+    make_clip(&input, "libvpx-vp9", "libopus", false);
+    let mut pv = Preview::open(&input, 44_100, 2).unwrap();
+    let info = pv.info();
+    assert!(info.has_video && info.has_audio, "{info:?}");
+    assert_eq!((info.width, info.height), (320, 240));
+    assert!((info.duration_secs - 1.0).abs() < 0.1, "{info:?}");
+
+    let (mut frames, mut samples) = (0, 0);
+    let mut last_video = -1.0;
+    while let Some(c) = pv.next().unwrap() {
+        match c {
+            Chunk::Video {
+                pts_secs,
+                width,
+                height,
+                rgba,
+            } => {
+                assert_eq!((width, height), (320, 240));
+                assert_eq!(rgba.len(), 320 * 240 * 4);
+                assert!(pts_secs > last_video, "{pts_secs} after {last_video}");
+                last_video = pts_secs;
+                frames += 1;
+            }
+            Chunk::Audio { samples: s, .. } => {
+                assert_eq!(s.len() % 2, 0);
+                samples += s.len() / 2;
+            }
+        }
+    }
+    assert_eq!(frames, 15);
+    // 1 s at 44.1 kHz, give or take the codec's padding.
+    assert!((40_000..50_000).contains(&samples), "{samples}");
+    assert_eq!(pv.next().unwrap(), None);
+
+    pv.seek(0.5).unwrap();
+    pv.set_equalizer(boost()).unwrap();
+    assert_eq!(pv.equalizer(), boost());
+    let mut seen = (false, false);
+    while let Some(c) = pv.next().unwrap() {
+        match c {
+            Chunk::Video { pts_secs, .. } => {
+                assert!(pts_secs >= 0.49, "{pts_secs}");
+                seen.0 = true;
+            }
+            Chunk::Audio { pts_secs, .. } => {
+                assert!(pts_secs >= 0.45, "{pts_secs}");
+                seen.1 = true;
+            }
+        }
+    }
+    assert_eq!(seen, (true, true));
+
+    let wav = dir.path().join("in.wav");
+    make_media(&wav, None, Some(("pcm_s16le", 48_000)), false);
+    let info = Preview::open(&wav, 48_000, 2).unwrap().info();
+    assert!(
+        !info.has_video && info.has_audio && info.width == 0,
+        "{info:?}"
+    );
+}
+
+/// Replaces the ID3 tag of the MP3 at `p` with one holding a PNG cover (APIC frame, ID3v2.3).
+fn add_png_cover(p: &Path) {
+    let mp3 = std::fs::read(p).unwrap();
+    let syncsafe = |b: &[u8]| {
+        b.iter()
+            .fold(0usize, |n, &x| n << 7 | usize::from(x & 0x7F))
+    };
+    let audio = if mp3.starts_with(b"ID3") {
+        &mp3[10 + syncsafe(&mp3[6..10])..]
+    } else {
+        &mp3[..]
+    };
+    let mut apic = vec![0u8]; // Latin-1 text
+    apic.extend_from_slice(b"image/png\0\x03\0"); // MIME, front cover, no description
+    apic.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x10\x08\x02\0\0\0");
+    let mut frame = b"APIC".to_vec();
+    frame.extend_from_slice(&(apic.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&apic);
+    let n = frame.len();
+    let mut out = b"ID3\x03\0\0".to_vec();
+    out.extend((0..4).rev().map(|i| ((n >> (7 * i)) & 0x7F) as u8));
+    out.extend_from_slice(&frame);
+    out.extend_from_slice(audio);
+    std::fs::write(p, out).unwrap();
+}
+
+#[test]
+fn preview_treats_cover_art_as_audio_only() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mp3 = dir.path().join("song.mp3");
+    make_media(&mp3, None, Some(("libmp3lame", 44_100)), false);
+    add_png_cover(&mp3);
+    let ictx = format::input(&mp3).unwrap();
+    let cover = ictx
+        .streams()
+        .best(media::Type::Video)
+        .expect("cover stream");
+    assert!(cover
+        .disposition()
+        .contains(format::stream::Disposition::ATTACHED_PIC));
+    drop(ictx);
+
+    let mut pv = Preview::open(&mp3, 48_000, 2).unwrap();
+    let info = pv.info();
+    assert!(!info.has_video && info.has_audio, "{info:?}");
+    assert_eq!((info.width, info.height), (0, 0));
+    let mut audio = 0;
+    while let Some(c) = pv.next().unwrap() {
+        assert!(matches!(c, Chunk::Audio { .. }), "{c:?}");
+        audio += 1;
+    }
+    assert!(audio > 10, "{audio}");
 }
