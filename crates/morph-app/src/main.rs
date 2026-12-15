@@ -4,10 +4,11 @@
 
 mod queue;
 
-use morph_core::video::h264_available;
-use morph_core::{InputKind, Metadata};
+use morph_core::video::{audio_available, h264_available};
+use morph_core::{AudioFormat, ImageFormat, InputKind, Metadata};
 use queue::{
-    choices, format_label, ignores_quality, kind_label, run_summary, Queue, Settings, Status,
+    choice_label, choices, format_label, ignores_quality, ignores_resolution, kind_label,
+    run_summary, Queue, Settings, Status,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,32 +168,58 @@ impl App {
             ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(80.0);
             ui.spacing_mut().item_spacing.y = 4.0; // label to control; groups get +12
             let mut shown = Vec::new();
-            for video in [false, true] {
-                if !self.queue.has_kind(video) && (video || self.queue.has_kind(true)) {
+            let q = &self.queue;
+            let image = InputKind::Image(ImageFormat::Png);
+            let only_images = !q.has_kind(InputKind::Video) && !q.has_kind(InputKind::Audio);
+            for kind in [image, InputKind::Video, InputKind::Audio] {
+                if !q.has_kind(kind) && !(kind == image && only_images) {
                     continue; // show only lists relevant to the queue (images when empty)
                 }
-                let (label, sel) = if video {
-                    ("Video format", &mut s.video_format)
-                } else {
-                    ("Image format", &mut s.image_format)
+                let (label, sel) = match kind {
+                    InputKind::Video => ("Video format", &mut s.video_format),
+                    InputKind::Audio => ("Audio format", &mut s.audio_format),
+                    InputKind::Image(_) => ("Image format", &mut s.image_format),
                 };
-                section(ui, label, !shown.is_empty());
-                let opts = choices(video);
+                if kind == InputKind::Audio {
+                    ui.horizontal(|ui| {
+                        section(ui, label, !shown.is_empty());
+                        help(
+                            ui,
+                            "M4A (AAC), Opus and MP3 are compressed: the bitrate follows \
+                             the source file, up to 320 kbit/s (256 kbit/s for Opus).\n\
+                             WAV is uncompressed and FLAC is lossless: no quality is lost, \
+                             but the files are larger.\n\
+                             To keep only the sound of a video, pick an audio format \
+                             in the video list.",
+                        );
+                    });
+                } else {
+                    section(ui, label, !shown.is_empty());
+                }
+                let opts = choices(kind);
                 if !opts.contains(sel) {
                     if let Some(f) = opts.first() {
                         *sel = *f; // e.g. MP4 default hidden when no H.264 encoder
                     }
                 }
                 egui::ComboBox::from_id_salt(label)
-                    .selected_text(format_label(*sel))
+                    .selected_text(choice_label(kind, *sel))
                     .show_ui(ui, |ui| {
                         for f in opts {
-                            ui.selectable_value(sel, f, format_label(f));
+                            ui.selectable_value(sel, f, choice_label(kind, f));
                         }
                     });
-                if video && cfg!(feature = "video") && !h264_available() {
+                let video_build = cfg!(feature = "video");
+                if kind == InputKind::Video && video_build && !h264_available() {
                     ui.label(
                         egui::RichText::new("MP4 unavailable: no H.264 encoder on this system")
+                            .small()
+                            .weak(),
+                    );
+                }
+                if kind != image && video_build && !audio_available(AudioFormat::Mp3) {
+                    ui.label(
+                        egui::RichText::new("MP3 unavailable: no MP3 encoder in this build")
                             .small()
                             .weak(),
                     );
@@ -211,29 +238,34 @@ impl App {
                 .on_disabled_hover_text(format!("Not used for {}", unused.join(" / ")));
 
             section(ui, "Resolution", true);
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("resolution")
-                    .selected_text(resolution_label(s.resolution))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.resolution, None, resolution_label(None));
-                        for r in RESOLUTIONS {
-                            ui.selectable_value(
-                                &mut s.resolution,
-                                Some(r),
-                                resolution_label(Some(r)),
-                            );
-                        }
-                    });
-                help(
-                    ui,
-                    "Keep original: the size does not change.\n\
+            let no_size = !shown.is_empty() && shown.iter().all(|f| ignores_resolution(*f));
+            ui.add_enabled_ui(!no_size, |ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("resolution")
+                        .selected_text(resolution_label(s.resolution))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.resolution, None, resolution_label(None));
+                            for r in RESOLUTIONS {
+                                ui.selectable_value(
+                                    &mut s.resolution,
+                                    Some(r),
+                                    resolution_label(Some(r)),
+                                );
+                            }
+                        });
+                    help(
+                        ui,
+                        "Keep original: the size does not change.\n\
                      Otherwise the size is set by the shorter side, like video quality \
                      on YouTube.\n\
                      720p: a 1920 × 1080 video becomes 1280 × 720; \
                      a vertical phone video becomes 720 × 1280.\n\
                      Files already smaller are left as they are.",
-                );
-            });
+                    );
+                })
+            })
+            .response
+            .on_disabled_hover_text("Not used for audio or MKV (no re-encoding)");
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -279,6 +311,7 @@ impl App {
         }
         if cfg!(feature = "video") {
             formats.push_str(" · Videos: MP4, MOV, MKV, WebM, AVI");
+            formats.push_str(" · Audio: MP3, WAV, FLAC, OGG, Opus, M4A, AAC");
         }
         ui.add_space((ui.available_height() / 2.0 - 110.0).max(0.0));
         ui.vertical_centered(|ui| {
@@ -288,7 +321,9 @@ impl App {
                 .inner_margin(32)
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("Drop images, videos or folders").size(18.0));
+                        ui.label(
+                            egui::RichText::new("Drop images, videos, audio or folders").size(18.0),
+                        );
                         ui.label(egui::RichText::new(formats).weak());
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {

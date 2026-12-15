@@ -1,8 +1,8 @@
 //! Queue and settings state, free of any drawing code.
 
-use morph_core::video::h264_available;
+use morph_core::video::{audio_available, h264_available};
 use morph_core::{
-    detect_input, supported_outputs, ConvertOptions, ImageFormat, InputKind, Metadata,
+    detect_input, supported_outputs, AudioFormat, ConvertOptions, ImageFormat, InputKind, Metadata,
     OutputFormat, Resize, VideoFormat,
 };
 use std::path::{Path, PathBuf};
@@ -30,7 +30,9 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub image_format: OutputFormat,
+    /// Target of videos: a video format, or an audio format to keep only the soundtrack.
     pub video_format: OutputFormat,
+    pub audio_format: OutputFormat,
     pub quality: u8,
     /// Shorter side in pixels (720 = 720p); `None` keeps the original size.
     pub resolution: Option<u32>,
@@ -45,6 +47,7 @@ impl Default for Settings {
         Self {
             image_format: OutputFormat::Image(ImageFormat::Jpeg),
             video_format: OutputFormat::Video(VideoFormat::Mp4H264),
+            audio_format: OutputFormat::Audio(AudioFormat::M4aAac),
             quality: defaults.quality,
             resolution: None,
             metadata: defaults.metadata,
@@ -59,6 +62,7 @@ impl Settings {
         match kind {
             InputKind::Image(_) => self.image_format,
             InputKind::Video => self.video_format,
+            InputKind::Audio => self.audio_format,
         }
     }
 
@@ -152,10 +156,12 @@ impl Queue {
             .collect()
     }
 
-    pub fn has_kind(&self, video: bool) -> bool {
+    /// True when an item is of the same kind as `kind` (any image format counts for images).
+    pub fn has_kind(&self, kind: InputKind) -> bool {
+        let d = std::mem::discriminant(&kind);
         self.items
             .iter()
-            .any(|i| matches!(i.kind, InputKind::Video) == video)
+            .any(|i| std::mem::discriminant(&i.kind) == d)
     }
 
     pub fn has_finished(&self) -> bool {
@@ -173,34 +179,33 @@ impl Queue {
     }
 }
 
-/// Output choices for images (`video = false`) or videos, minus what this build/machine lacks.
-pub fn choices(video: bool) -> Vec<OutputFormat> {
+/// Output choices for an input kind, minus what this build/machine lacks.
+pub fn choices(kind: InputKind) -> Vec<OutputFormat> {
     filter_outputs(
-        supported_outputs(if video {
-            InputKind::Video
-        } else {
-            InputKind::Image(ImageFormat::Png)
-        }),
+        supported_outputs(kind),
         cfg!(feature = "video"),
         h264_available(),
+        audio_available(AudioFormat::Mp3),
     )
 }
 
-/// Pure part of [`choices`]: no video build -> no video formats; no H.264 encoder -> no MP4.
-fn filter_outputs(all: Vec<OutputFormat>, video: bool, h264: bool) -> Vec<OutputFormat> {
+/// Pure part of [`choices`]: no video build -> no video or audio formats; no H.264 encoder -> no
+/// MP4; no MP3 encoder -> no MP3.
+fn filter_outputs(all: Vec<OutputFormat>, video: bool, h264: bool, mp3: bool) -> Vec<OutputFormat> {
     all.into_iter()
         .filter(|f| match f {
             OutputFormat::Video(VideoFormat::Mp4H264) => video && h264,
-            OutputFormat::Video(_) => video,
-            _ => true,
+            OutputFormat::Audio(AudioFormat::Mp3) => video && mp3,
+            OutputFormat::Video(_) | OutputFormat::Audio(_) => video,
+            OutputFormat::Image(_) => true,
         })
         .collect()
 }
 
-/// True when this build can read the input (HEIC needs `heic`, videos need `video`).
+/// True when this build can read the input (HEIC needs `heic`, videos and audio need `video`).
 fn input_enabled(kind: InputKind) -> bool {
     match kind {
-        InputKind::Video => cfg!(feature = "video"),
+        InputKind::Video | InputKind::Audio => cfg!(feature = "video"),
         InputKind::Image(ImageFormat::Heic) => cfg!(feature = "heic"),
         InputKind::Image(_) => true,
     }
@@ -219,23 +224,53 @@ pub fn format_label(f: OutputFormat) -> &'static str {
         OutputFormat::Video(VideoFormat::WebmVp9) => "WebM (VP9)",
         OutputFormat::Video(VideoFormat::WebmAv1) => "WebM (AV1)",
         OutputFormat::Video(VideoFormat::MkvRemux) => "MKV (no re-encoding)",
+        OutputFormat::Audio(AudioFormat::M4aAac) => "M4A (AAC)",
+        OutputFormat::Audio(AudioFormat::Opus) => "Opus",
+        OutputFormat::Audio(AudioFormat::Mp3) => "MP3",
+        OutputFormat::Audio(AudioFormat::Wav) => "WAV",
+        OutputFormat::Audio(AudioFormat::Flac) => "FLAC",
     }
 }
 
-/// Short source-format label of a detected input kind ("PNG", or "Video").
+/// Label of `f` in the format list of `kind`: audio targets say "audio only" in the video list.
+pub fn choice_label(kind: InputKind, f: OutputFormat) -> &'static str {
+    match (kind, f) {
+        (InputKind::Video, OutputFormat::Audio(a)) => match a {
+            AudioFormat::M4aAac => "M4A — audio only (AAC)",
+            AudioFormat::Opus => "Opus — audio only",
+            AudioFormat::Mp3 => "MP3 — audio only",
+            AudioFormat::Wav => "WAV — audio only (uncompressed)",
+            AudioFormat::Flac => "FLAC — audio only (lossless)",
+        },
+        _ => format_label(f),
+    }
+}
+
+/// Short source-format label of a detected input kind ("PNG", "Video" or "Audio").
 pub fn kind_label(k: InputKind) -> &'static str {
     match k {
         InputKind::Image(f) => format_label(OutputFormat::Image(f)),
         InputKind::Video => "Video",
+        InputKind::Audio => "Audio",
     }
 }
 
-/// True when the encoder for `f` has no quality knob (lossless, fixed palette or remux).
+/// True when the encoder for `f` has no quality knob (lossless, fixed palette, remux, or
+/// audio, whose bitrate follows the source).
 pub fn ignores_quality(f: OutputFormat) -> bool {
     matches!(
         f,
         OutputFormat::Image(ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Gif)
             | OutputFormat::Video(VideoFormat::Gif | VideoFormat::MkvRemux)
+            | OutputFormat::Audio(_)
+    )
+}
+
+/// True when `f` keeps the original size whatever the resolution setting (remux, audio).
+pub fn ignores_resolution(f: OutputFormat) -> bool {
+    matches!(
+        f,
+        OutputFormat::Video(VideoFormat::MkvRemux) | OutputFormat::Audio(_)
     )
 }
 
@@ -270,25 +305,27 @@ mod tests {
         std::fs::write(d.join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         std::fs::write(d.join("sub/b.mkv"), [0x1A, 0x45, 0xDF, 0xA3]).unwrap();
         std::fs::write(d.join("sub/notes.txt"), b"hi").unwrap();
+        std::fs::write(d.join("sub/c.flac"), b"fLaC").unwrap();
         let mut q = Queue::default();
         let r = q.add_paths([d.clone()]);
         assert_eq!(
             r,
-            // Without the `video` feature the .mkv is skipped too.
+            // Without the `video` feature the .mkv and .flac are skipped too.
             if cfg!(feature = "video") {
                 AddReport {
-                    added: 2,
+                    added: 3,
                     skipped: 1,
                 }
             } else {
                 AddReport {
                     added: 1,
-                    skipped: 2,
+                    skipped: 3,
                 }
             }
         );
-        assert_eq!(q.has_kind(true), cfg!(feature = "video"));
-        assert!(q.has_kind(false));
+        assert_eq!(q.has_kind(InputKind::Video), cfg!(feature = "video"));
+        assert_eq!(q.has_kind(InputKind::Audio), cfg!(feature = "video"));
+        assert!(q.has_kind(InputKind::Image(ImageFormat::Jpeg)));
         // Adding the same file again queues nothing.
         assert_eq!(q.add_paths([d.join("a.png")]).added, 0);
         let _ = std::fs::remove_dir_all(d);
@@ -329,22 +366,40 @@ mod tests {
         s.out_dir = Some("/out".into());
         assert_eq!(s.out_dir_for(Path::new("/x/a.png")), PathBuf::from("/out"));
         assert_eq!(s.target(InputKind::Video), s.video_format);
+        assert_eq!(
+            s.target(InputKind::Audio),
+            OutputFormat::Audio(AudioFormat::M4aAac)
+        );
     }
 
     #[test]
     fn default_formats_are_offered() {
         let s = Settings::default();
-        assert!(choices(false).contains(&s.image_format));
+        assert!(choices(InputKind::Image(ImageFormat::Png)).contains(&s.image_format));
+        if cfg!(feature = "video") {
+            assert!(choices(InputKind::Audio).contains(&s.audio_format));
+        }
     }
 
     #[test]
     fn unavailable_video_outputs_are_hidden() {
         let all = supported_outputs(InputKind::Video);
         let mp4 = OutputFormat::Video(VideoFormat::Mp4H264);
-        assert!(filter_outputs(all.clone(), false, true).is_empty());
-        let no_h264 = filter_outputs(all.clone(), true, false);
+        assert!(filter_outputs(all.clone(), false, true, true).is_empty());
+        let no_h264 = filter_outputs(all.clone(), true, false, true);
         assert!(!no_h264.contains(&mp4) && no_h264.len() == all.len() - 1);
-        assert_eq!(filter_outputs(all.clone(), true, true), all);
+        assert_eq!(filter_outputs(all.clone(), true, true, true), all);
+        // Videos can be turned into audio; audio stays audio.
+        let opus = OutputFormat::Audio(AudioFormat::Opus);
+        assert!(no_h264.contains(&opus));
+        let audio = supported_outputs(InputKind::Audio);
+        assert!(filter_outputs(audio.clone(), false, false, true).is_empty());
+        assert_eq!(filter_outputs(audio.clone(), true, false, true), audio);
+        let mp3 = OutputFormat::Audio(AudioFormat::Mp3);
+        let no_mp3 = filter_outputs(audio.clone(), true, true, false);
+        assert!(!no_mp3.contains(&mp3) && no_mp3.len() == audio.len() - 1);
+        assert!(!filter_outputs(all.clone(), true, true, false).contains(&mp3));
+        assert!(audio.iter().all(|f| matches!(f, OutputFormat::Audio(_))));
     }
 
     #[test]
@@ -357,6 +412,25 @@ mod tests {
         assert_eq!(run_summary(12, 1, false), "12 converted · 1 failed");
         assert_eq!(run_summary(5, 0, true), "Cancelled · 5 converted");
         assert_eq!(kind_label(InputKind::Image(ImageFormat::Png)), "PNG");
+        assert_eq!(kind_label(InputKind::Audio), "Audio");
+        let m4a = OutputFormat::Audio(AudioFormat::M4aAac);
+        assert!(ignores_quality(m4a) && ignores_resolution(m4a));
+        assert_eq!(
+            choice_label(InputKind::Video, m4a),
+            "M4A — audio only (AAC)"
+        );
+        assert_eq!(choice_label(InputKind::Audio, m4a), "M4A (AAC)");
+        let flac = OutputFormat::Audio(AudioFormat::Flac);
+        assert_eq!(
+            choice_label(InputKind::Video, flac),
+            "FLAC — audio only (lossless)"
+        );
+        assert_eq!(choice_label(InputKind::Audio, flac), "FLAC");
+        assert!(ignores_quality(flac) && ignores_resolution(flac));
+        assert!(!ignores_resolution(OutputFormat::Video(
+            VideoFormat::WebmVp9
+        )));
+        assert!(!ignores_resolution(OutputFormat::Image(ImageFormat::Jpeg)));
     }
 
     #[test]
@@ -367,5 +441,6 @@ mod tests {
             cfg!(feature = "heic")
         );
         assert_eq!(input_enabled(InputKind::Video), cfg!(feature = "video"));
+        assert_eq!(input_enabled(InputKind::Audio), cfg!(feature = "video"));
     }
 }

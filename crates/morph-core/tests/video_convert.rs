@@ -4,7 +4,8 @@
 use ffmpeg::{codec, encoder, filter, format, frame, media, Dictionary, Packet, Rational};
 use ffmpeg_next as ffmpeg;
 use morph_core::{
-    convert, ConvertOptions, Error, Job, Metadata, OutputFormat, Resize, VideoFormat,
+    convert, detect_input, AudioFormat, ConvertOptions, Error, InputKind, Job, Metadata,
+    OutputFormat, Resize, VideoFormat,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,45 +38,52 @@ fn flush(
 
 /// Writes a 1 s 320x240 15 fps clip with a stereo sine track, in the container deduced from `path`.
 fn make_clip(path: &Path, vcodec: &str, acodec: &str, tags: bool) {
+    make_media(path, Some(vcodec), Some((acodec, 48_000)), tags);
+}
+
+/// Like [`make_clip`], with the video or the audio track (codec, sample rate) left out when `None`.
+fn make_media(path: &Path, vcodec: Option<&str>, audio: Option<(&str, i32)>, tags: bool) {
     let mut octx = format::output(path).unwrap();
     let global = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+    let mut video = vcodec.map(|vcodec| {
+        let mut vg = graph(
+            "buffersink",
+            "testsrc2=size=320x240:rate=15:duration=1,format=yuv420p",
+        );
+        let vtb = vg.get("out").unwrap().sink().time_base();
+        let vc = encoder::find_by_name(vcodec).unwrap_or_else(|| panic!("{vcodec} missing"));
+        let mut vost = octx.add_stream(vc).unwrap();
+        let mut venc = codec::context::Context::new_with_codec(vc)
+            .encoder()
+            .video()
+            .unwrap();
+        venc.set_width(320);
+        venc.set_height(240);
+        venc.set_format(format::Pixel::YUV420P);
+        venc.set_time_base(vtb);
+        venc.set_frame_rate(Some(Rational(15, 1)));
+        if global {
+            venc.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        let mut o = Dictionary::new();
+        if vcodec == "libvpx-vp9" {
+            o.set("deadline", "realtime");
+            o.set("cpu-used", "8");
+        }
+        let venc = venc.open_with(o).unwrap();
+        vost.set_parameters(&venc);
+        (vg, vtb, venc, vost.index())
+    });
 
-    let mut vg = graph(
-        "buffersink",
-        "testsrc2=size=320x240:rate=15:duration=1,format=yuv420p",
-    );
-    let vtb = vg.get("out").unwrap().sink().time_base();
-    let vc = encoder::find_by_name(vcodec).unwrap_or_else(|| panic!("{vcodec} missing"));
-    let mut vost = octx.add_stream(vc).unwrap();
-    let mut venc = codec::context::Context::new_with_codec(vc)
-        .encoder()
-        .video()
-        .unwrap();
-    venc.set_width(320);
-    venc.set_height(240);
-    venc.set_format(format::Pixel::YUV420P);
-    venc.set_time_base(vtb);
-    venc.set_frame_rate(Some(Rational(15, 1)));
-    if global {
-        venc.set_flags(codec::Flags::GLOBAL_HEADER);
-    }
-    let mut o = Dictionary::new();
-    if vcodec == "libvpx-vp9" {
-        o.set("deadline", "realtime");
-        o.set("cpu-used", "8");
-    }
-    let mut venc = venc.open_with(o).unwrap();
-    vost.set_parameters(&venc);
-    let vidx = vost.index();
-
-    let (afmt, sfmt) = if acodec == "aac" {
+    let mut audio = audio.map(|(acodec, rate)| {
+    let (afmt, sfmt) = if acodec == "aac" || acodec == "libmp3lame" {
         ("fltp", format::Sample::F32(format::sample::Type::Planar))
     } else {
         ("s16", format::Sample::I16(format::sample::Type::Packed))
     };
     let mut ag = graph(
         "abuffersink",
-        &format!("sine=frequency=440:sample_rate=48000:duration=1,aformat=sample_fmts={afmt}:channel_layouts=stereo"),
+        &format!("sine=frequency=440:sample_rate={rate}:duration=1,aformat=sample_fmts={afmt}:channel_layouts=stereo"),
     );
     let ac = encoder::find_by_name(acodec).unwrap_or_else(|| panic!("{acodec} missing"));
     let mut aost = octx.add_stream(ac).unwrap();
@@ -83,21 +91,24 @@ fn make_clip(path: &Path, vcodec: &str, acodec: &str, tags: bool) {
         .encoder()
         .audio()
         .unwrap();
-    aenc.set_rate(48_000);
+    aenc.set_rate(rate);
     aenc.set_channel_layout(ffmpeg::ChannelLayout::STEREO);
     aenc.set_format(sfmt);
     aenc.set_bit_rate(96_000);
-    aenc.set_time_base(Rational(1, 48_000));
+    aenc.set_time_base(Rational(1, rate));
     if global {
         aenc.set_flags(codec::Flags::GLOBAL_HEADER);
     }
-    let mut aenc = aenc.open_as(ac).unwrap();
+    let aenc = aenc.open_as(ac).unwrap();
     aost.set_parameters(&aenc);
-    let aidx = aost.index();
-    ag.get("out")
-        .unwrap()
-        .sink()
-        .set_frame_size(aenc.frame_size());
+    if aenc.frame_size() > 0 {
+        ag.get("out")
+            .unwrap()
+            .sink()
+            .set_frame_size(aenc.frame_size());
+    }
+    (ag, aenc, aost.index(), rate)
+    });
 
     if tags {
         let mut md = Dictionary::new();
@@ -107,22 +118,26 @@ fn make_clip(path: &Path, vcodec: &str, acodec: &str, tags: bool) {
     }
     octx.write_header().unwrap();
 
-    let mut vf = frame::Video::empty();
-    while vg.get("out").unwrap().sink().frame(&mut vf).is_ok() {
-        vf.set_kind(ffmpeg::picture::Type::None);
-        venc.send_frame(&vf).unwrap();
-        flush(&mut venc, &mut octx, vidx, vtb);
+    if let Some((vg, vtb, venc, vidx)) = video.as_mut() {
+        let mut vf = frame::Video::empty();
+        while vg.get("out").unwrap().sink().frame(&mut vf).is_ok() {
+            vf.set_kind(ffmpeg::picture::Type::None);
+            venc.send_frame(&vf).unwrap();
+            flush(venc, &mut octx, *vidx, *vtb);
+        }
+        venc.send_eof().unwrap();
+        flush(venc, &mut octx, *vidx, *vtb);
     }
-    venc.send_eof().unwrap();
-    flush(&mut venc, &mut octx, vidx, vtb);
 
-    let mut af = frame::Audio::empty();
-    while ag.get("out").unwrap().sink().frame(&mut af).is_ok() {
-        aenc.send_frame(&af).unwrap();
-        flush(&mut aenc, &mut octx, aidx, Rational(1, 48_000));
+    if let Some((ag, aenc, aidx, rate)) = audio.as_mut() {
+        let mut af = frame::Audio::empty();
+        while ag.get("out").unwrap().sink().frame(&mut af).is_ok() {
+            aenc.send_frame(&af).unwrap();
+            flush(aenc, &mut octx, *aidx, Rational(1, *rate));
+        }
+        aenc.send_eof().unwrap();
+        flush(aenc, &mut octx, *aidx, Rational(1, *rate));
     }
-    aenc.send_eof().unwrap();
-    flush(&mut aenc, &mut octx, aidx, Rational(1, 48_000));
     octx.write_trailer().unwrap();
 }
 
@@ -428,4 +443,185 @@ fn mp4_h264_uses_the_system_encoder_or_reports_it_missing() {
     let b = std::fs::read(&out).unwrap();
     let pos = |t: &[u8]| b.windows(4).position(|w| w == t).unwrap();
     assert!(pos(b"moov") < pos(b"mdat"));
+}
+
+fn audio_job(input: &Path, output: &Path, f: AudioFormat, options: ConvertOptions) -> Job {
+    Job {
+        input: input.into(),
+        output: output.into(),
+        format: OutputFormat::Audio(f),
+        options,
+    }
+}
+
+struct AudioInfo {
+    container: String,
+    has_video: bool,
+    audio: codec::Id,
+    sample_rate: i32,
+    /// File and audio stream tags together (Ogg keeps them on the stream).
+    meta: Vec<(String, String)>,
+}
+
+fn probe_audio(p: &Path) -> AudioInfo {
+    let ictx = format::input(p).unwrap();
+    let a = ictx
+        .streams()
+        .best(media::Type::Audio)
+        .expect("audio stream");
+    AudioInfo {
+        container: ictx.format().name().to_string(),
+        has_video: ictx.streams().best(media::Type::Video).is_some(),
+        audio: a.parameters().id(),
+        sample_rate: unsafe { (*a.parameters().as_ptr()).sample_rate },
+        meta: ictx
+            .metadata()
+            .iter()
+            .chain(a.metadata().iter())
+            .map(|(k, v)| (k.to_lowercase(), v.to_string()))
+            .collect(),
+    }
+}
+
+const AUDIO_OUTPUTS: [(AudioFormat, codec::Id, &str); 5] = [
+    (AudioFormat::M4aAac, codec::Id::AAC, "mp4"),
+    (AudioFormat::Opus, codec::Id::OPUS, "ogg"),
+    (AudioFormat::Mp3, codec::Id::MP3, "mp3"),
+    (AudioFormat::Wav, codec::Id::PCM_S16LE, "wav"),
+    (AudioFormat::Flac, codec::Id::FLAC, "flac"),
+];
+
+/// Lossless outputs keep the source sample rate; the others are resampled to 48 kHz.
+fn expected_rate(f: AudioFormat, source: i32) -> i32 {
+    match f {
+        AudioFormat::Wav | AudioFormat::Flac => source,
+        _ => 48_000,
+    }
+}
+
+fn no_leftovers(dir: &Path) {
+    let parts: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".morph-part"))
+        .collect();
+    assert!(parts.is_empty(), "{parts:?}");
+}
+
+#[test]
+fn video_converts_to_audio_only() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for input in clips(dir.path()) {
+        for (f, id, container) in AUDIO_OUTPUTS {
+            let name = input.file_name().unwrap().to_string_lossy();
+            let out = dir.path().join(format!("{name}.{}", f.extension()));
+            run(&audio_job(&input, &out, f, ConvertOptions::default())).unwrap();
+            let i = probe_audio(&out);
+            assert_eq!(i.audio, id, "{input:?} {f:?}");
+            assert!(!i.has_video, "{input:?} {f:?}");
+            assert!(i.container.contains(container), "{}", i.container);
+            assert_eq!(detect_input(&out).unwrap(), InputKind::Audio);
+        }
+    }
+    no_leftovers(dir.path());
+}
+
+#[test]
+fn audio_files_convert_to_every_audio_format() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, acodec) in [
+        ("in.wav", "pcm_s16le"),
+        ("in.flac", "flac"),
+        ("in.m4a", "aac"),
+        ("in.mp3", "libmp3lame"),
+    ] {
+        let input = dir.path().join(name);
+        make_media(&input, None, Some((acodec, 44_100)), false);
+        assert_eq!(detect_input(&input).unwrap(), InputKind::Audio, "{name}");
+        for (f, id, container) in AUDIO_OUTPUTS {
+            let out = dir.path().join(format!("{name}.{}", f.extension()));
+            run(&audio_job(&input, &out, f, ConvertOptions::default())).unwrap();
+            let i = probe_audio(&out);
+            assert_eq!(i.audio, id, "{name} {f:?}");
+            assert_eq!(i.sample_rate, expected_rate(f, 44_100), "{name} {f:?}");
+            assert!(i.container.contains(container), "{}", i.container);
+        }
+    }
+    no_leftovers(dir.path());
+}
+
+#[test]
+fn video_without_audio_reports_it_and_leaves_no_file() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("silent.mkv");
+    make_media(&input, Some("libvpx-vp9"), None, false);
+    for (f, _, _) in AUDIO_OUTPUTS {
+        let out = dir.path().join(format!("out.{}", f.extension()));
+        let e = run(&audio_job(&input, &out, f, ConvertOptions::default()))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("this file has no audio track"), "{e}");
+        assert!(!out.exists());
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn audio_metadata_follows_the_policy() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.mp4");
+    make_clip(&input, "mpeg4", "aac", true);
+    for (f, _, _) in AUDIO_OUTPUTS {
+        for (m, kept) in [(Metadata::Strip, false), (Metadata::Keep, true)] {
+            let out = dir.path().join(format!("{m:?}.{}", f.extension()));
+            let o = ConvertOptions {
+                metadata: m,
+                ..Default::default()
+            };
+            run(&audio_job(&input, &out, f, o)).unwrap();
+            let meta = probe_audio(&out).meta;
+            let has = meta
+                .iter()
+                .any(|(k, v)| k == "title" && v == "Secret holiday");
+            assert_eq!(has, kept, "{f:?} {m:?}: {meta:?}");
+        }
+    }
+}
+
+#[test]
+fn audio_progress_and_cancel() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.webm");
+    make_clip(&input, "libvpx-vp9", "libopus", false);
+    for (f, _, _) in AUDIO_OUTPUTS {
+        let out = dir.path().join(format!("p.{}", f.extension()));
+        let seen = Mutex::new(Vec::new());
+        let j = audio_job(&input, &out, f, ConvertOptions::default());
+        convert(
+            &j,
+            &|p| seen.lock().unwrap().push(p),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.len() > 2, "{seen:?}");
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        assert_eq!(*seen.last().unwrap(), 1.0);
+
+        let out = dir.path().join(format!("c.{}", f.extension()));
+        let cancel = AtomicBool::new(false);
+        let r = convert(
+            &audio_job(&input, &out, f, ConvertOptions::default()),
+            &|_| cancel.store(true, Ordering::Relaxed),
+            &cancel,
+        );
+        assert!(matches!(r, Err(Error::Cancelled)), "{f:?}: {r:?}");
+        assert!(!out.exists());
+    }
+    no_leftovers(dir.path());
 }
