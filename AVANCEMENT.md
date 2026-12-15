@@ -1,8 +1,8 @@
-# Avancement — Morph-Format v1
+# Avancement — Morph-Format
 
-Mis à jour le 2026-11-08.
+Mis à jour le 2026-12-15.
 
-**État : v1 terminée et empaquetée (installeur seul, le .zip portable a été retiré le 2026-11-08).** Pour produire l'installeur : `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` (sortie dans `dist\`).
+**État : v0.1.0 publiée sur GitHub (release `v0.1.0`, installeur seul) ; CI GitHub Actions en place. En cours : extraction audio (vidéo → audio, audio → audio).** Pour produire l'installeur : `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` (sortie dans `dist\`).
 
 Terminées : 12 / 12 · En cours : 0
 
@@ -28,12 +28,17 @@ Terminées : 12 / 12 · En cours : 0
 - `cargo build -p morph-app --features heic,video` : OK.
 - FFmpeg compilé en LGPL (`--disable-libx264 --disable-libx265`, sans `--enable-gpl` ni `--enable-nonfree`).
 
+## En cours (v0.2)
+
+| # | Tâche | Dépend de | État |
+|---|---|---|---|
+| T13 | Recompiler les dépendances natives (FFmpeg LGPL, libheif) dans `../morph-deps` sur ce PC | — | En cours |
+| T14 | Audio : vidéo → M4A/Opus, fichiers audio (MP3, WAV, FLAC, OGG, Opus, M4A, AAC) → M4A/Opus, débit = celui de la source | — | En cours |
+
 ## Reste à faire (toi)
 
-- Lancer l'appli et la tester à la main : personne ne l'a encore ouverte.
 - Tester H.264 sous macOS et Linux (VAAPI non testé).
-- Vérifier les marques déposées pour le nom avant de publier.
-- Pousser sur GitHub quand tu es prêt.
+- Vérifier les marques déposées pour le nom.
 
 ## Historique
 
@@ -60,3 +65,6 @@ Terminées : 12 / 12 · En cours : 0
 - 2026-11-08 — Bug corrigé : MP4 indisponible dans l'appli (Media Foundation refusait de s'ouvrir sur le fil COM STA de l'interface ; la détection H.264 tourne maintenant sur son propre fil). Test de non-régression ajouté. Non commité.
 - 2026-11-08 — Mode Scale retiré de l'interface : Resize = Original ou Resolution. Non commité.
 - 2026-11-08 — Resize simplifié en une liste « Resolution » : Keep original (défaut), 4K, 1440p, 1080p, 720p, 480p, 360p. Non commité.
+- 2026-11-08 — Release `v0.1.0` publiée sur GitHub (installeur NSIS). Les changements « non commités » ci-dessus font partie du commit `59a8c39` (historique réécrit).
+- 2026-11-10 — `morph-deps` cherché à côté du dossier du dépôt (`0e61d42`). CI GitHub Actions : fmt, clippy, tests, build par défaut (`5f986d7`).
+- 2026-12-15 — Reprise. `morph-deps` absent de ce PC : T13 lancée. T14 (audio) lancée.
