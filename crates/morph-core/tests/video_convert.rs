@@ -800,3 +800,59 @@ fn preview_decodes_seeks_and_equalizes() {
         "{info:?}"
     );
 }
+
+/// Replaces the ID3 tag of the MP3 at `p` with one holding a PNG cover (APIC frame, ID3v2.3).
+fn add_png_cover(p: &Path) {
+    let mp3 = std::fs::read(p).unwrap();
+    let syncsafe = |b: &[u8]| {
+        b.iter()
+            .fold(0usize, |n, &x| n << 7 | usize::from(x & 0x7F))
+    };
+    let audio = if mp3.starts_with(b"ID3") {
+        &mp3[10 + syncsafe(&mp3[6..10])..]
+    } else {
+        &mp3[..]
+    };
+    let mut apic = vec![0u8]; // Latin-1 text
+    apic.extend_from_slice(b"image/png\0\x03\0"); // MIME, front cover, no description
+    apic.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x10\x08\x02\0\0\0");
+    let mut frame = b"APIC".to_vec();
+    frame.extend_from_slice(&(apic.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&apic);
+    let n = frame.len();
+    let mut out = b"ID3\x03\0\0".to_vec();
+    out.extend((0..4).rev().map(|i| ((n >> (7 * i)) & 0x7F) as u8));
+    out.extend_from_slice(&frame);
+    out.extend_from_slice(audio);
+    std::fs::write(p, out).unwrap();
+}
+
+#[test]
+fn preview_treats_cover_art_as_audio_only() {
+    ffmpeg::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mp3 = dir.path().join("song.mp3");
+    make_media(&mp3, None, Some(("libmp3lame", 44_100)), false);
+    add_png_cover(&mp3);
+    let ictx = format::input(&mp3).unwrap();
+    let cover = ictx
+        .streams()
+        .best(media::Type::Video)
+        .expect("cover stream");
+    assert!(cover
+        .disposition()
+        .contains(format::stream::Disposition::ATTACHED_PIC));
+    drop(ictx);
+
+    let mut pv = Preview::open(&mp3, 48_000, 2).unwrap();
+    let info = pv.info();
+    assert!(!info.has_video && info.has_audio, "{info:?}");
+    assert_eq!((info.width, info.height), (0, 0));
+    let mut audio = 0;
+    while let Some(c) = pv.next().unwrap() {
+        assert!(matches!(c, Chunk::Audio { .. }), "{c:?}");
+        audio += 1;
+    }
+    assert!(audio > 10, "{audio}");
+}
