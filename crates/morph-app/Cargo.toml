@@ -14,7 +14,7 @@ path = "src/main.rs"
 cpal = { version = "0.18.2", optional = true }
 eframe = "0.37.0"
 egui = "0.37.0"
-morph-core = { version = "0.3.0", path = "../morph-core" }
+morph-core = { version = "0.4.0", path = "../morph-core" }
 rfd = "0.17.2"
 walkdir = "2.5.0"
 
