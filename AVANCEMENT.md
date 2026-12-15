@@ -2,7 +2,7 @@
 
 Mis à jour le 2026-12-15.
 
-**État : v0.1.0 publiée sur GitHub (release `v0.1.0`, installeur seul) ; CI GitHub Actions en place. v0.2 sur `main` (non publiée) : conversion audio (vidéo → audio, audio → audio).** Pour produire l'installeur : `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` (sortie dans `dist\`).
+**État : v0.2.0 publiée sur GitHub (release `v0.2.0` : installeur + zip `morph-deps` pour les développeurs) ; CI GitHub Actions en place.** Pour produire l'installeur : `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` (sortie dans `dist\`).
 
 Terminées : 12 / 12 · En cours : 0
 
@@ -28,7 +28,7 @@ Terminées : 12 / 12 · En cours : 0
 - `cargo build -p morph-app --features heic,video` : OK.
 - FFmpeg compilé en LGPL (`--disable-libx264 --disable-libx265`, sans `--enable-gpl` ni `--enable-nonfree`).
 
-## v0.2 (sur `main`, non publiée)
+## v0.2.0 (publiée le 2026-12-15)
 
 | # | Tâche | Dépend de | État |
 |---|---|---|---|
@@ -40,8 +40,6 @@ Vérification (2026-12-15, sur `main`) : `cargo fmt --check`, `cargo clippy -D w
 ## Reste à faire (toi)
 
 - Ouvrir l'appli et tester l'audio à la main (listes « Video format » / « Audio format », MP3/WAV/FLAC).
-- **Option 2 :** zipper `morph-deps` et le joindre à une release GitHub dédiée (ex. `deps-2026-12`), avec une étape « télécharger au lieu de compiler » dans la doc. Claude prépare le zip et la doc ; la publication attend ton feu vert.
-- Publier la v0.2 (version, installeur, release) quand tu le décides.
 - Tester H.264 sous macOS et Linux (VAAPI non testé).
 - Vérifier les marques déposées pour le nom.
 
@@ -75,3 +73,4 @@ Vérification (2026-12-15, sur `main`) : `cargo fmt --check`, `cargo clippy -D w
 - 2026-12-15 — Reprise. `morph-deps` absent de ce PC : T13 lancée. T14 (audio) lancée.
 - 2026-12-15 — T13 : vcpkg recompilé sur ce PC (15 Go de RAM : `VCPKG_MAX_CONCURRENCY=3`, release seule). FFmpeg 9.1 de vcpkg incompatible avec `ffmpeg-sys-next` 9.0 → FFmpeg figé en 9.0.2 (`f554825`). MP3 ajouté (libmp3lame, LGPL, `07dfb5e`).
 - 2026-12-15 — T14 intégrée sur `main` (`1e450bc`) : 5 formats audio, documents de licence LAME. Vérification complète OK.
+- 2026-12-15 — Release `v0.2.0` publiée : installeur (12 DLL, dont `libmp3lame.dll`) et `morph-deps-0.2.0-windows-x64.zip` (bibliothèques précompilées : sur un autre PC, le dézipper à côté du dépôt au lieu de compiler FFmpeg). Commits locaux réécrits avec l'adresse noreply GitHub avant le push (GitHub refusait l'adresse privée) ; ce dépôt utilise maintenant l'adresse noreply.
