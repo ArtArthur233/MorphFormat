@@ -7,6 +7,7 @@
 
 use super::engine::{audio_graph, init, target_dims};
 use crate::{Equalizer, Error, Resize, Result};
+use ffmpeg::format::stream::Disposition;
 use ffmpeg::{codec, decoder, ffi, filter, format, frame, media, ChannelLayout, Rational};
 use ffmpeg_next as ffmpeg;
 use std::collections::VecDeque;
@@ -75,6 +76,8 @@ pub struct Preview {
     rate: u32,
     channels: u16,
     pending: VecDeque<Chunk>,
+    /// Container start time (s), subtracted so chunks run from 0 to the duration.
+    start: f64,
     /// After a seek: chunks before this time are decoded but dropped.
     skip_until: f64,
     eof: bool,
@@ -99,10 +102,17 @@ impl Preview {
         }
         init();
         let ictx = format::input(path).map_err(ff)?;
-        let vidx = ictx.streams().best(media::Type::Video).map(|s| s.index());
+        // Cover art (an attached picture) is not a video: the file previews as audio only.
+        let vidx = ictx
+            .streams()
+            .best(media::Type::Video)
+            .filter(|s| !s.disposition().contains(Disposition::ATTACHED_PIC))
+            .map(|s| s.index());
         let aidx = ictx.streams().best(media::Type::Audio).map(|s| s.index());
         let video = vidx.map(|i| video_part(&ictx, i)).transpose()?;
         let duration = ictx.duration();
+        // SAFETY: reads a plain field of the open input context.
+        let start = unsafe { (*ictx.as_ptr()).start_time };
         let mut p = Preview {
             info: PreviewInfo {
                 duration_secs: if duration > 0 {
@@ -121,6 +131,11 @@ impl Preview {
             rate: audio_rate,
             channels: audio_channels,
             pending: VecDeque::new(),
+            start: if start == ffi::AV_NOPTS_VALUE {
+                0.0
+            } else {
+                start as f64 / f64::from(ffi::AV_TIME_BASE)
+            },
             skip_until: f64::NEG_INFINITY,
             eof: false,
             ictx,
@@ -181,7 +196,7 @@ impl Preview {
     /// (decoding resumes at the previous keyframe; earlier frames are dropped).
     pub fn seek(&mut self, secs: f64) -> Result<()> {
         let secs = secs.max(0.0);
-        let ts = (secs * f64::from(ffi::AV_TIME_BASE)) as i64;
+        let ts = ((secs + self.start) * f64::from(ffi::AV_TIME_BASE)) as i64;
         // max_ts is inclusive: lands on the keyframe at or before `ts`.
         self.ictx.seek(ts, ..ts).map_err(ff)?;
         self.pending.clear();
@@ -251,7 +266,7 @@ impl Preview {
         let mut out = frame::Video::empty();
         while v.dec.receive_frame(&mut f).is_ok() {
             let ts = f.timestamp();
-            if ts.is_some_and(|t| secs(t, v.tb) < self.skip_until) {
+            if ts.is_some_and(|t| secs(t, v.tb) - self.start < self.skip_until) {
                 continue; // before the seek target: not worth scaling
             }
             f.set_pts(ts);
@@ -270,7 +285,7 @@ impl Preview {
                     rgba.extend_from_slice(&out.data(0)[y * stride..y * stride + row]);
                 }
                 self.pending.push_back(Chunk::Video {
-                    pts_secs: out.pts().map_or(0.0, |p| secs(p, v.sink_tb)),
+                    pts_secs: out.pts().map_or(0.0, |p| secs(p, v.sink_tb) - self.start),
                     width: w,
                     height: h,
                     rgba,
@@ -306,7 +321,9 @@ impl Preview {
         let mut sink = a.graph.get("out").ok_or(ffmpeg::Error::FilterNotFound)?;
         while sink.sink().frame(&mut out).is_ok() {
             let n = out.samples() * ch;
-            let pts = out.pts().map_or(a.clock, |p| secs(p, a.sink_tb));
+            let pts = out
+                .pts()
+                .map_or(a.clock, |p| secs(p, a.sink_tb) - self.start);
             a.clock = pts + out.samples() as f64 / f64::from(self.rate);
             if a.clock <= self.skip_until {
                 continue;

@@ -234,11 +234,25 @@ impl Equalizer {
         if volume != 0.0 {
             f.push(format!("volume={volume:.1}dB"));
         }
-        if volume + max_band > 0.0 {
+        // Adjacent one-octave bands overlap: any boost may add up past 0 dB.
+        if volume > 0.0 || max_band > 0.0 {
             f.push("alimiter=level=0:latency=1".into());
         }
         Some(f.join(","))
     }
+}
+
+/// One conversion to run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Job {
+    /// Source file.
+    pub input: PathBuf,
+    /// Destination file (must not exist; see `output_path`).
+    pub output: PathBuf,
+    /// Target format.
+    pub format: OutputFormat,
+    /// Settings.
+    pub options: ConvertOptions,
 }
 
 #[cfg(test)]
@@ -281,6 +295,15 @@ mod tests {
         let s = cut.filter_spec(48_000).unwrap();
         assert!(!s.contains("alimiter") && !s.contains("volume"), "{s}");
         assert_eq!(s.matches("equalizer=").count(), 10);
+        // Overlapping boosts can clip even with the volume down: limiter kept.
+        let wide = Equalizer {
+            gains_db: [6.0; 10],
+            volume_db: -6.0,
+        };
+        assert!(wide
+            .filter_spec(48_000)
+            .unwrap()
+            .ends_with("alimiter=level=0:latency=1"));
     }
 
     #[test]
@@ -290,17 +313,4 @@ mod tests {
         assert_eq!(p[0], ("Flat", Equalizer::default()));
         assert!(p[1..].iter().all(|(_, e)| !e.is_flat()));
     }
-}
-
-/// One conversion to run.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Job {
-    /// Source file.
-    pub input: PathBuf,
-    /// Destination file (must not exist; see `output_path`).
-    pub output: PathBuf,
-    /// Target format.
-    pub format: OutputFormat,
-    /// Settings.
-    pub options: ConvertOptions,
 }
