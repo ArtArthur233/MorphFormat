@@ -319,9 +319,7 @@ impl Player {
                     self.screen(ui, egui::vec2(screen_w, slider_h + 64.0), item.kind);
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
-                        let before = item.eq;
-                        eq_ui(ui, &mut item.eq, slider_h, target);
-                        if item.eq != before {
+                        if eq_ui(ui, &mut item.eq, slider_h, target) {
                             self.set_equalizer(item.eq);
                         }
                     });
@@ -393,14 +391,19 @@ impl Player {
                 self.toggle();
             }
             let end = self.info.duration_secs;
-            let time = format!("{} / {}", clock_text(pos), clock_text(end));
+            // While the handle is dragged it keeps its own position; playback seeks on release.
+            let id = ui.scope_id().with("seek-drag");
+            let mut t = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(pos);
+            let time = format!("{} / {}", clock_text(t), clock_text(end));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(time).monospace());
                 ui.spacing_mut().slider_width = ui.available_width() - 8.0;
-                let mut t = pos;
                 let bar = egui::Slider::new(&mut t, 0.0..=end.max(0.001)).show_value(false);
                 let r = ui.add_enabled(end > 0.0, bar).on_hover_text("Seek");
-                if r.changed() {
+                if r.dragged() {
+                    ui.data_mut(|d| d.insert_temp(id, t));
+                } else if r.drag_stopped() || r.changed() {
+                    ui.data_mut(|d| d.remove::<f64>(id));
                     self.seek(t);
                 }
             });
@@ -438,8 +441,10 @@ fn band_label(hz: u32) -> String {
 }
 
 /// Ten vertical band sliders and a volume slider (±12 dB), presets, Reset, and the hints of
-/// the item's target format.
-fn eq_ui(ui: &mut egui::Ui, eq: &mut Equalizer, slider_h: f32, target: OutputFormat) {
+/// the item's target format. True when the playback should take the new levels: a slider
+/// was released (not while it is dragged), moved by keyboard, or a preset / Reset was picked.
+fn eq_ui(ui: &mut egui::Ui, eq: &mut Equalizer, slider_h: f32, target: OutputFormat) -> bool {
+    let mut apply = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Equalizer").small().strong().weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -449,6 +454,7 @@ fn eq_ui(ui: &mut egui::Ui, eq: &mut Equalizer, slider_h: f32, target: OutputFor
                 .clicked()
             {
                 *eq = Equalizer::default();
+                apply = true;
             }
             let presets = Equalizer::presets();
             let current = presets
@@ -462,6 +468,7 @@ fn eq_ui(ui: &mut egui::Ui, eq: &mut Equalizer, slider_h: f32, target: OutputFor
                     for (name, p) in presets {
                         if ui.selectable_label(current == *name, *name).clicked() {
                             eq.gains_db = p.gains_db; // the volume stays as set
+                            apply = true;
                         }
                     }
                 })
@@ -484,13 +491,20 @@ fn eq_ui(ui: &mut egui::Ui, eq: &mut Equalizer, slider_h: f32, target: OutputFor
                         .show_value(false)
                         .step_by(0.5);
                     let r = ui.add(s);
+                    let mut done = r.drag_stopped() || (r.changed() && !r.dragged());
+                    if r.double_clicked() {
+                        *v = 0.0; // double-click resets the band (or volume) to 0 dB
+                        done = true;
+                    }
                     r.on_hover_text(format!("{tip}: {:+.1} dB", *v));
                     ui.label(egui::RichText::new(label).small());
+                    done
                 },
-            );
+            )
+            .inner
         };
         for (g, hz) in eq.gains_db.iter_mut().zip(EQ_BANDS_HZ) {
-            column(ui, g, &band_label(hz), &format!("{hz} Hz"));
+            apply |= column(ui, g, &band_label(hz), &format!("{hz} Hz"));
         }
         // A fixed-height line: `separator` would stretch the card to the bottom of the window.
         let (line, _) = ui.allocate_exact_size(egui::vec2(13.0, slider_h), egui::Sense::hover());
@@ -500,18 +514,58 @@ fn eq_ui(ui: &mut egui::Ui, eq: &mut Equalizer, slider_h: f32, target: OutputFor
             line.y_range(),
             egui::Stroke::new(1.0, border),
         );
-        column(ui, &mut eq.volume_db, "Vol", "Volume");
+        apply |= column(ui, &mut eq.volume_db, "Vol", "Volume");
+    });
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Reverb").small().strong().weak());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = 90.0;
+        // Same as the bands: applied on release, double-click restores the default.
+        let knob =
+            |ui: &mut egui::Ui, v: &mut f32, on: bool, label: &str, tip: &str, reset: f32| {
+                ui.add_enabled(on, egui::Label::new(egui::RichText::new(label).small()));
+                let s = egui::Slider::new(v, 0.0..=100.0)
+                    .show_value(false)
+                    .step_by(1.0);
+                let r = ui.add_enabled(on, s);
+                let mut done = r.drag_stopped() || (r.changed() && !r.dragged());
+                if r.double_clicked() {
+                    *v = reset;
+                    done = true;
+                }
+                r.on_hover_text(format!("{tip}: {:.0} %", *v));
+                done
+            };
+        apply |= knob(
+            ui,
+            &mut eq.reverb_mix,
+            true,
+            "Amount",
+            "Reverb amount (0 = off)",
+            0.0,
+        );
+        ui.add_space(6.0);
+        let on = eq.reverb_mix > 0.0;
+        apply |= knob(
+            ui,
+            &mut eq.reverb_room,
+            on,
+            "Room",
+            "Room size, small to large",
+            50.0,
+        );
     });
     let hint = match target {
         OutputFormat::Video(VideoFormat::MkvRemux) if !eq.is_flat() => {
-            Some("With EQ, the sound is re-encoded; the video is still copied.")
+            Some("With EQ or reverb, the sound is re-encoded; the video is still copied.")
         }
-        OutputFormat::Video(VideoFormat::Gif) => Some("GIF has no sound: EQ not used."),
+        OutputFormat::Video(VideoFormat::Gif) => Some("GIF has no sound: EQ and reverb not used."),
         _ => None,
     };
     if let Some(h) = hint {
         ui.label(egui::RichText::new(h).small().weak());
     }
+    apply
 }
 
 /// Default output device and its preferred configuration.
@@ -737,7 +791,7 @@ mod tests {
             if now > 1.1 && eq_sent.is_none() {
                 let loud = Equalizer {
                     gains_db: [12.0; 10],
-                    volume_db: 0.0,
+                    ..Equalizer::default()
                 };
                 tx.send(Cmd::Eq(loud)).unwrap();
                 eq_sent = Some(step);

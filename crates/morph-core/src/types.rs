@@ -152,15 +152,63 @@ pub const EQ_BANDS_HZ: [u32; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 800
 /// Largest boost or cut (dB) of a band and of the volume; values beyond are clamped.
 pub const EQ_MAX_DB: f32 = 12.0;
 
-/// A 10-band graphic equalizer plus an output volume, applied per file.
+/// A 10-band graphic equalizer, an output volume and a reverb, applied per file.
 ///
 /// `gains_db[i]` is the gain of the band centred on `EQ_BANDS_HZ[i]`, in -12..=12 dB;
 /// `volume_db` is a global gain in -12..=12 dB. Out-of-range values are clamped and
-/// everything is rounded to 0.1 dB when the filters are built. `Default` is flat.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// everything is rounded to 0.1 dB when the filters are built.
+/// `reverb_mix` (0 = off) and `reverb_room` (small to large room) are percentages, 0..=100.
+/// `Default` is flat, reverb off, room 50 %.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Equalizer {
     pub gains_db: [f32; 10],
     pub volume_db: f32,
+    pub reverb_mix: f32,
+    pub reverb_room: f32,
+}
+
+impl Default for Equalizer {
+    fn default() -> Self {
+        preset([0.0; 10])
+    }
+}
+
+/// Clamps a percentage to 0..=100 and rounds it to 1 % (NaN counts as 0).
+fn pct(v: f32) -> f32 {
+    if v.is_nan() {
+        return 0.0;
+    }
+    v.clamp(0.0, 100.0).round()
+}
+
+/// Reverb as two cascaded multi-tap `aecho` filters (early reflections, then a sparser
+/// tail), or `None` when off. FFmpeg has no reverb filter; enough taps sound diffuse.
+fn reverb_spec(mix: f32, room: f32) -> Option<String> {
+    let (mix, room) = (pct(mix) / 100.0, pct(room) / 100.0);
+    if mix == 0.0 {
+        return None;
+    }
+    let scale = 0.5 + 1.5 * room; // delay multiplier: small room 0.5x, large 2x
+    let tail = 0.45 + 0.4 * room; // how slowly the echoes fade
+    let stage = |delays: &[f32]| {
+        let mut ds = Vec::new();
+        let mut gs = Vec::new();
+        let mut sum = 0.0;
+        for (k, d) in delays.iter().enumerate() {
+            let g = (mix * 0.8 * tail.powi(k as i32 + 1)).max(0.001);
+            sum += g;
+            ds.push(format!("{:.0}", d * scale));
+            gs.push(format!("{g:.3}"));
+        }
+        // Keeps the level close to the dry sound; the limiter catches the rest.
+        let out = 1.0 / (1.0 + 0.5 * sum);
+        format!("aecho=1:{out:.3}:{}:{}", ds.join("|"), gs.join("|"))
+    };
+    Some(format!(
+        "{},{}",
+        stage(&[11.0, 17.0, 23.0, 31.0, 41.0, 47.0]),
+        stage(&[67.0, 89.0, 113.0, 149.0])
+    ))
 }
 
 /// Clamps to ±`EQ_MAX_DB` and rounds to 0.1 dB (NaN counts as 0).
@@ -175,6 +223,8 @@ const fn preset(gains_db: [f32; 10]) -> Equalizer {
     Equalizer {
         gains_db,
         volume_db: 0.0,
+        reverb_mix: 0.0,
+        reverb_room: 50.0,
     }
 }
 
@@ -203,9 +253,11 @@ static PRESETS: [(&str, Equalizer); 6] = [
 ];
 
 impl Equalizer {
-    /// True when the equalizer leaves the audio untouched (every band and the volume at 0 dB).
+    /// True when the audio is left untouched (every band and the volume at 0 dB, no reverb).
     pub fn is_flat(&self) -> bool {
-        self.gains_db.iter().all(|&g| eq_db(g) == 0.0) && eq_db(self.volume_db) == 0.0
+        self.gains_db.iter().all(|&g| eq_db(g) == 0.0)
+            && eq_db(self.volume_db) == 0.0
+            && pct(self.reverb_mix) == 0.0
     }
 
     /// Named presets, "Flat" first, in display order.
@@ -215,8 +267,9 @@ impl Equalizer {
 
     /// FFmpeg audio filter chain applying this equalizer to audio at `sample_rate` Hz,
     /// or `None` when flat. Converts to float first; one peaking `equalizer` per non-zero
-    /// band (bands at or above the Nyquist frequency are skipped), then `volume`, then an
-    /// `alimiter` (no latency, no auto-level) when anything boosts, so boosts do not clip.
+    /// band (bands at or above the Nyquist frequency are skipped), then the reverb, then
+    /// `volume`, then an `alimiter` (no latency, no auto-level) when anything boosts or the
+    /// reverb is on, so the result does not clip.
     pub fn filter_spec(&self, sample_rate: u32) -> Option<String> {
         if self.is_flat() {
             return None;
@@ -230,12 +283,15 @@ impl Equalizer {
                 max_band = max_band.max(g);
             }
         }
+        let reverb = reverb_spec(self.reverb_mix, self.reverb_room);
+        let has_reverb = reverb.is_some();
+        f.extend(reverb);
         let volume = eq_db(self.volume_db);
         if volume != 0.0 {
             f.push(format!("volume={volume:.1}dB"));
         }
         // Adjacent one-octave bands overlap: any boost may add up past 0 dB.
-        if volume > 0.0 || max_band > 0.0 {
+        if volume > 0.0 || max_band > 0.0 || has_reverb {
             f.push("alimiter=level=0:latency=1".into());
         }
         Some(f.join(","))
@@ -290,7 +346,7 @@ mod tests {
         // Cuts only: no limiter.
         let cut = Equalizer {
             gains_db: [-6.0; 10],
-            volume_db: 0.0,
+            ..Equalizer::default()
         };
         let s = cut.filter_spec(48_000).unwrap();
         assert!(!s.contains("alimiter") && !s.contains("volume"), "{s}");
@@ -299,11 +355,32 @@ mod tests {
         let wide = Equalizer {
             gains_db: [6.0; 10],
             volume_db: -6.0,
+            ..Equalizer::default()
         };
         assert!(wide
             .filter_spec(48_000)
             .unwrap()
             .ends_with("alimiter=level=0:latency=1"));
+    }
+
+    #[test]
+    fn reverb_is_off_at_zero_and_grows_with_the_room() {
+        let mut e = Equalizer {
+            reverb_room: 100.0,
+            ..Equalizer::default()
+        };
+        assert!(e.is_flat(), "room alone does nothing");
+        e.reverb_mix = 40.0;
+        assert!(!e.is_flat());
+        let large = e.filter_spec(48_000).unwrap();
+        assert_eq!(large.matches("aecho=").count(), 2, "{large}");
+        assert!(large.ends_with("alimiter=level=0:latency=1"), "{large}");
+        // 149 ms tap: 2x in a large room, 0.5x in a small one.
+        assert!(large.contains("|298:"), "{large}");
+        e.reverb_room = 0.0;
+        assert!(e.filter_spec(48_000).unwrap().contains("|74:"));
+        e.reverb_mix = f32::NAN;
+        assert!(e.is_flat());
     }
 
     #[test]

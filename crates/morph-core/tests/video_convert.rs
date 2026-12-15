@@ -684,6 +684,7 @@ fn equalizer_changes_the_output_audio_and_flat_leaves_it() {
     let loud = Equalizer {
         gains_db: [12.0; 10],
         volume_db: 12.0,
+        ..Equalizer::default()
     };
     let mut pv = Preview::open(&wav, 48_000, 2).unwrap();
     pv.set_equalizer(loud).unwrap();

@@ -6,7 +6,7 @@ Convert photos, videos and music to other formats on your own computer. Nothing 
 - Turn phone videos (MOV, MP4) into MP4, WebM or an animated GIF.
 - Keep only the sound of a video (M4A, Opus, MP3, WAV or FLAC), or convert audio files from one format to another.
 - Shrink videos to 1080p, 720p and so on, to send or share them more easily.
-- Preview a video or audio file in the window before converting it, and tune its sound with a 10-band equalizer (presets included); the converted file gets the same sound.
+- Preview a video or audio file in the window before converting it, and tune its sound with a 10-band equalizer (presets included) and an adjustable reverb; the converted file gets the same sound.
 - Convert a whole folder at once.
 
 Free and open source.
