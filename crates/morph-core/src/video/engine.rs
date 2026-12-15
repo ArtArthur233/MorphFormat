@@ -1,7 +1,9 @@
 //! FFmpeg pipelines: transcode to WebM (VP9 / AV1 + Opus), MP4 (system H.264 + AAC) and GIF; remux to Matroska;
 //! audio only to M4A (AAC), Opus, MP3, WAV and FLAC.
 
-use crate::{AudioFormat, Error, Job, Metadata, OutputFormat, Resize, Result, VideoFormat};
+use crate::{
+    AudioFormat, Equalizer, Error, Job, Metadata, OutputFormat, Resize, Result, VideoFormat,
+};
 use ffmpeg::{
     codec, decoder, encoder, ffi, filter, format, frame, media, picture, ChannelLayout, Dictionary,
     Packet, Rational,
@@ -237,7 +239,7 @@ fn crf(quality: u8) -> u32 {
 }
 
 /// Output size: resize applied, aspect ratio kept, never upscaled by `Fit`, both sides even.
-fn target_dims(w: u32, h: u32, resize: Option<Resize>) -> (u32, u32) {
+pub(super) fn target_dims(w: u32, h: u32, resize: Option<Resize>) -> (u32, u32) {
     let s = match resize {
         None => 1.0,
         Some(Resize::Percent(p)) => f64::from(p.max(1)) / 100.0,
@@ -259,7 +261,7 @@ fn target_dims(w: u32, h: u32, resize: Option<Resize>) -> (u32, u32) {
 
 static INIT: Once = Once::new();
 
-fn init() {
+pub(super) fn init() {
     INIT.call_once(|| {
         let _ = ffmpeg::init();
         ffmpeg::log::set_level(ffmpeg::log::Level::Error);
@@ -350,7 +352,7 @@ fn run(
         .map(|s| s.index());
 
     match spec {
-        None => remux(&mut ictx, &mut octx, vidx, aidx, cancel, &report),
+        None => remux(job, &mut ictx, &mut octx, vidx, aidx, cancel, &report),
         Some(spec) => transcode(job, spec, &mut ictx, &mut octx, vidx, aidx, cancel, &report),
     }
 }
@@ -428,7 +430,8 @@ fn run_audio(
         .map(|s| s.index())
         .ok_or_else(|| Stop::Msg("this file has no audio track".into()))?;
     let mut octx = format::output_as(tmp, container)?;
-    let mut a = audio_lane(&ictx, &mut octx, aidx, encoder, rate)?;
+    let eq = &job.options.equalizer;
+    let mut a = audio_lane(&ictx, &mut octx, aidx, encoder, rate, eq)?;
     if job.options.metadata == Metadata::Keep {
         // Ogg inputs keep their tags on the stream, the others on the file.
         let mut md = ictx.metadata().to_owned();
@@ -486,7 +489,9 @@ fn finish_audio(a: &mut ALane, octx: &mut format::context::Output, cancel: &Atom
     write_packets(|p| a.enc.receive_packet(p).is_ok(), i, octx, f, t)
 }
 
+/// Stream copy to Matroska; with a non-flat equalizer the audio is re-encoded to Opus instead.
 fn remux(
+    job: &Job,
     ictx: &mut format::context::Input,
     octx: &mut format::context::Output,
     vidx: usize,
@@ -494,23 +499,41 @@ fn remux(
     cancel: &AtomicBool,
     report: &dyn Fn(Option<i64>, Rational),
 ) -> Run<()> {
+    let eq = &job.options.equalizer;
+    let eq_audio = aidx.filter(|_| !eq.is_flat());
     let mut map = vec![None; ictx.nb_streams() as usize];
     let mut in_tb = vec![Rational(0, 1); map.len()];
-    for (n, i) in [Some(vidx), aidx].into_iter().flatten().enumerate() {
+    let copied = [Some(vidx), aidx.filter(|_| eq_audio.is_none())];
+    for i in copied.into_iter().flatten() {
         let ist = ictx.stream(i).ok_or(ffmpeg::Error::StreamNotFound)?;
         let mut ost = octx.add_stream(encoder::find(codec::Id::None))?;
         ost.set_parameters(ist.parameters());
         // A tag from the source container may be invalid in Matroska.
         unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = 0 };
-        map[i] = Some(n);
+        map[i] = Some(ost.index());
         in_tb[i] = ist.time_base();
     }
+    let rate = AudioRate::UpTo(OPUS_MAX);
+    let mut a = eq_audio
+        .map(|i| audio_lane(ictx, octx, i, "libopus", rate, eq))
+        .transpose()?;
     octx.write_header()?;
+    if let Some(a) = a.as_mut() {
+        a.out_tb = octx
+            .stream(a.out_idx)
+            .ok_or(ffmpeg::Error::StreamNotFound)?
+            .time_base();
+    }
     for (stream, mut packet) in ictx.packets() {
         if cancel.load(Ordering::Relaxed) {
             return Err(Stop::Cancelled);
         }
         let i = stream.index();
+        if let Some(a) = a.as_mut().filter(|a| a.in_idx == i) {
+            a.dec.send_packet(&packet)?;
+            pump_audio(a, octx, cancel)?;
+            continue;
+        }
         let Some(o) = map[i] else { continue };
         if i == vidx {
             report(packet.pts().or(packet.dts()), in_tb[i]);
@@ -524,6 +547,9 @@ fn remux(
         packet.set_position(-1);
         packet.set_stream(o);
         packet.write_interleaved(octx)?;
+    }
+    if let Some(a) = a.as_mut() {
+        finish_audio(a, octx, cancel)?;
     }
     octx.write_trailer()?;
     Ok(())
@@ -559,7 +585,7 @@ fn transcode(
     let mut v = video_lane(ictx, octx, vidx, spec, opts)?;
     let mut a = aidx
         .zip(spec.audio_encoder)
-        .map(|(i, enc)| audio_lane(ictx, octx, i, enc, AudioRate::Video))
+        .map(|(i, enc)| audio_lane(ictx, octx, i, enc, AudioRate::Video, &opts.equalizer))
         .transpose()?;
     let mut mux = Dictionary::new();
     for (k, v) in spec.mux_opts {
@@ -778,17 +804,14 @@ fn audio_lane(
     idx: usize,
     name: &str,
     rate: AudioRate,
+    eq: &Equalizer,
 ) -> Run<ALane> {
     let ist = ictx.stream(idx).ok_or(ffmpeg::Error::StreamNotFound)?;
     let in_tb = ist.time_base();
     let dec = codec::context::Context::from_parameters(ist.parameters())?
         .decoder()
         .audio()?;
-    let in_layout = if dec.channel_layout().bits() != 0 {
-        dec.channel_layout()
-    } else {
-        ChannelLayout::default(i32::from(dec.channels()))
-    };
+    let in_layout = in_layout(&dec);
     // Mono stays mono, everything else is mixed down to stereo.
     let aac = name == "aac";
     let (layout, lname, mut kbps) = match (in_layout.channels() == 1, aac) {
@@ -817,29 +840,12 @@ fn audio_lane(
         _ => ("s16", format::Sample::I16(format::sample::Type::Packed)),
     };
 
-    let mut graph = filter::Graph::new();
-    let args = format!(
-        "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
-        in_tb.numerator(),
-        in_tb.denominator(),
-        dec.rate(),
-        dec.format().name(),
-        in_layout.bits()
-    );
-    graph.add(
-        &filter::find("abuffer").ok_or(ffmpeg::Error::FilterNotFound)?,
-        "in",
-        &args,
+    let mut graph = audio_graph(
+        &dec,
+        in_tb,
+        eq,
+        &format!("aformat=sample_fmts={sfmt}:sample_rates={sample_rate}:channel_layouts={lname}"),
     )?;
-    graph.add(
-        &filter::find("abuffersink").ok_or(ffmpeg::Error::FilterNotFound)?,
-        "out",
-        "",
-    )?;
-    graph.output("in", 0)?.input("out", 0)?.parse(&format!(
-        "aformat=sample_fmts={sfmt}:sample_rates={sample_rate}:channel_layouts={lname}"
-    ))?;
-    graph.validate()?;
 
     let codec = encoder::find_by_name(name)
         .ok_or_else(|| Stop::Msg(format!("encoder {name} missing from this FFmpeg build")))?;
@@ -875,6 +881,51 @@ fn audio_lane(
         enc,
         out_tb: Rational(1, 1),
     })
+}
+
+/// Channel layout of a decoder, the default one for its channel count when unset.
+pub(super) fn in_layout(dec: &decoder::Audio) -> ChannelLayout {
+    if dec.channel_layout().bits() != 0 {
+        dec.channel_layout()
+    } else {
+        ChannelLayout::default(i32::from(dec.channels()))
+    }
+}
+
+/// `abuffer` "in" fed by `dec` -> the equalizer's filters (when not flat) -> `tail` -> `abuffersink` "out".
+/// Shared by conversion and preview, so the preview sounds like the output.
+pub(super) fn audio_graph(
+    dec: &decoder::Audio,
+    in_tb: Rational,
+    eq: &Equalizer,
+    tail: &str,
+) -> std::result::Result<filter::Graph, ffmpeg::Error> {
+    let mut graph = filter::Graph::new();
+    let args = format!(
+        "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
+        in_tb.numerator(),
+        in_tb.denominator(),
+        dec.rate(),
+        dec.format().name(),
+        in_layout(dec).bits()
+    );
+    graph.add(
+        &filter::find("abuffer").ok_or(ffmpeg::Error::FilterNotFound)?,
+        "in",
+        &args,
+    )?;
+    graph.add(
+        &filter::find("abuffersink").ok_or(ffmpeg::Error::FilterNotFound)?,
+        "out",
+        "",
+    )?;
+    let spec = match eq.filter_spec(dec.rate()) {
+        Some(eq) => format!("{eq},{tail}"),
+        None => tail.to_string(),
+    };
+    graph.output("in", 0)?.input("out", 0)?.parse(&spec)?;
+    graph.validate()?;
+    Ok(graph)
 }
 
 /// True for lossless codecs (FLAC, PCM/WAV, ALAC...), whose bitrate says nothing about quality.

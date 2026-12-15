@@ -4,6 +4,9 @@
 
 #[cfg(feature = "video")]
 mod engine;
+/// Preview decoder for a player shown before conversion (same audio filters as the output).
+#[cfg(feature = "video")]
+pub mod preview;
 
 use crate::{AudioFormat, Job, Result};
 use std::sync::atomic::AtomicBool;

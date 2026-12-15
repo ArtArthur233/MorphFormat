@@ -128,17 +128,167 @@ pub struct ConvertOptions {
     pub metadata: Metadata,
     /// Video bitrate in kbit/s, overriding `quality` when set.
     pub video_bitrate_kbps: Option<u32>,
+    /// Equalizer applied to the audio of video and audio outputs (flat = untouched audio).
+    /// A non-flat equalizer makes `MkvRemux` re-encode its audio to Opus (the video is still copied).
+    pub equalizer: Equalizer,
 }
 
 impl Default for ConvertOptions {
-    /// Quality 90, no resize, metadata stripped (privacy first).
+    /// Quality 90, no resize, metadata stripped (privacy first), flat equalizer.
     fn default() -> Self {
         Self {
             quality: 90,
             resize: None,
             metadata: Metadata::Strip,
             video_bitrate_kbps: None,
+            equalizer: Equalizer::default(),
         }
+    }
+}
+
+/// Centre frequencies (Hz) of the 10 equalizer bands, one octave apart.
+pub const EQ_BANDS_HZ: [u32; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+/// Largest boost or cut (dB) of a band and of the volume; values beyond are clamped.
+pub const EQ_MAX_DB: f32 = 12.0;
+
+/// A 10-band graphic equalizer plus an output volume, applied per file.
+///
+/// `gains_db[i]` is the gain of the band centred on `EQ_BANDS_HZ[i]`, in -12..=12 dB;
+/// `volume_db` is a global gain in -12..=12 dB. Out-of-range values are clamped and
+/// everything is rounded to 0.1 dB when the filters are built. `Default` is flat.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Equalizer {
+    pub gains_db: [f32; 10],
+    pub volume_db: f32,
+}
+
+/// Clamps to ±`EQ_MAX_DB` and rounds to 0.1 dB (NaN counts as 0).
+fn eq_db(v: f32) -> f32 {
+    if v.is_nan() {
+        return 0.0;
+    }
+    (v.clamp(-EQ_MAX_DB, EQ_MAX_DB) * 10.0).round() / 10.0
+}
+
+const fn preset(gains_db: [f32; 10]) -> Equalizer {
+    Equalizer {
+        gains_db,
+        volume_db: 0.0,
+    }
+}
+
+static PRESETS: [(&str, Equalizer); 6] = [
+    ("Flat", preset([0.0; 10])),
+    (
+        "Bass boost",
+        preset([6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ),
+    (
+        "Treble boost",
+        preset([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 5.0, 6.0]),
+    ),
+    (
+        "Voice / Podcast",
+        preset([-8.0, -6.0, -3.0, 0.0, 1.0, 2.0, 3.0, 3.0, 1.0, -2.0]),
+    ),
+    (
+        "Loudness",
+        preset([5.0, 4.0, 2.0, 0.0, -1.0, -1.0, 0.0, 2.0, 3.0, 4.0]),
+    ),
+    (
+        "Bass cut",
+        preset([-10.0, -8.0, -5.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ),
+];
+
+impl Equalizer {
+    /// True when the equalizer leaves the audio untouched (every band and the volume at 0 dB).
+    pub fn is_flat(&self) -> bool {
+        self.gains_db.iter().all(|&g| eq_db(g) == 0.0) && eq_db(self.volume_db) == 0.0
+    }
+
+    /// Named presets, "Flat" first, in display order.
+    pub fn presets() -> &'static [(&'static str, Equalizer)] {
+        &PRESETS
+    }
+
+    /// FFmpeg audio filter chain applying this equalizer to audio at `sample_rate` Hz,
+    /// or `None` when flat. Converts to float first; one peaking `equalizer` per non-zero
+    /// band (bands at or above the Nyquist frequency are skipped), then `volume`, then an
+    /// `alimiter` (no latency, no auto-level) when anything boosts, so boosts do not clip.
+    pub fn filter_spec(&self, sample_rate: u32) -> Option<String> {
+        if self.is_flat() {
+            return None;
+        }
+        let mut f = vec!["aformat=sample_fmts=flt|fltp".to_string()];
+        let mut max_band = 0.0f32;
+        for (&hz, &g) in EQ_BANDS_HZ.iter().zip(&self.gains_db) {
+            let g = eq_db(g);
+            if g != 0.0 && hz * 2 < sample_rate {
+                f.push(format!("equalizer=f={hz}:t=o:w=1:g={g:.1}"));
+                max_band = max_band.max(g);
+            }
+        }
+        let volume = eq_db(self.volume_db);
+        if volume != 0.0 {
+            f.push(format!("volume={volume:.1}dB"));
+        }
+        if volume + max_band > 0.0 {
+            f.push("alimiter=level=0:latency=1".into());
+        }
+        Some(f.join(","))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_and_clamping() {
+        assert!(Equalizer::default().is_flat());
+        assert_eq!(Equalizer::default().filter_spec(48_000), None);
+        let mut e = Equalizer::default();
+        e.gains_db[0] = 0.01; // rounds to 0
+        e.volume_db = f32::NAN;
+        assert!(e.is_flat());
+        e.gains_db[9] = 0.5;
+        assert!(!e.is_flat());
+        assert!(ConvertOptions::default().equalizer.is_flat());
+    }
+
+    #[test]
+    fn filter_spec_chains_bands_volume_and_limiter() {
+        let mut e = Equalizer::default();
+        e.gains_db[0] = 40.0; // clamped to +12
+        e.gains_db[5] = -3.04;
+        e.gains_db[9] = 6.0;
+        e.volume_db = -2.0;
+        assert_eq!(
+            e.filter_spec(48_000).unwrap(),
+            "aformat=sample_fmts=flt|fltp,equalizer=f=31:t=o:w=1:g=12.0,\
+             equalizer=f=1000:t=o:w=1:g=-3.0,equalizer=f=16000:t=o:w=1:g=6.0,\
+             volume=-2.0dB,alimiter=level=0:latency=1"
+        );
+        // 16 kHz is above Nyquist at 22.05 kHz: skipped.
+        assert!(!e.filter_spec(22_050).unwrap().contains("f=16000"));
+        // Cuts only: no limiter.
+        let cut = Equalizer {
+            gains_db: [-6.0; 10],
+            volume_db: 0.0,
+        };
+        let s = cut.filter_spec(48_000).unwrap();
+        assert!(!s.contains("alimiter") && !s.contains("volume"), "{s}");
+        assert_eq!(s.matches("equalizer=").count(), 10);
+    }
+
+    #[test]
+    fn presets_start_flat_and_differ() {
+        let p = Equalizer::presets();
+        assert_eq!(p.len(), 6);
+        assert_eq!(p[0], ("Flat", Equalizer::default()));
+        assert!(p[1..].iter().all(|(_, e)| !e.is_flat()));
     }
 }
 
