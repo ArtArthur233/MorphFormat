@@ -156,12 +156,13 @@ impl Queue {
             .collect()
     }
 
-    /// True when an item is of the same kind as `kind` (any image format counts for images).
-    pub fn has_kind(&self, kind: InputKind) -> bool {
+    /// Number of items of the same kind as `kind` (any image format counts for images).
+    pub fn count_kind(&self, kind: InputKind) -> usize {
         let d = std::mem::discriminant(&kind);
         self.items
             .iter()
-            .any(|i| std::mem::discriminant(&i.kind) == d)
+            .filter(|i| std::mem::discriminant(&i.kind) == d)
+            .count()
     }
 
     pub fn has_finished(&self) -> bool {
@@ -229,20 +230,6 @@ pub fn format_label(f: OutputFormat) -> &'static str {
         OutputFormat::Audio(AudioFormat::Mp3) => "MP3",
         OutputFormat::Audio(AudioFormat::Wav) => "WAV",
         OutputFormat::Audio(AudioFormat::Flac) => "FLAC",
-    }
-}
-
-/// Label of `f` in the format list of `kind`: audio targets say "audio only" in the video list.
-pub fn choice_label(kind: InputKind, f: OutputFormat) -> &'static str {
-    match (kind, f) {
-        (InputKind::Video, OutputFormat::Audio(a)) => match a {
-            AudioFormat::M4aAac => "M4A — audio only (AAC)",
-            AudioFormat::Opus => "Opus — audio only",
-            AudioFormat::Mp3 => "MP3 — audio only",
-            AudioFormat::Wav => "WAV — audio only (uncompressed)",
-            AudioFormat::Flac => "FLAC — audio only (lossless)",
-        },
-        _ => format_label(f),
     }
 }
 
@@ -323,9 +310,9 @@ mod tests {
                 }
             }
         );
-        assert_eq!(q.has_kind(InputKind::Video), cfg!(feature = "video"));
-        assert_eq!(q.has_kind(InputKind::Audio), cfg!(feature = "video"));
-        assert!(q.has_kind(InputKind::Image(ImageFormat::Jpeg)));
+        assert_eq!(q.count_kind(InputKind::Video) > 0, cfg!(feature = "video"));
+        assert_eq!(q.count_kind(InputKind::Audio) > 0, cfg!(feature = "video"));
+        assert!(q.count_kind(InputKind::Image(ImageFormat::Jpeg)) > 0);
         // Adding the same file again queues nothing.
         assert_eq!(q.add_paths([d.join("a.png")]).added, 0);
         let _ = std::fs::remove_dir_all(d);
@@ -415,17 +402,7 @@ mod tests {
         assert_eq!(kind_label(InputKind::Audio), "Audio");
         let m4a = OutputFormat::Audio(AudioFormat::M4aAac);
         assert!(ignores_quality(m4a) && ignores_resolution(m4a));
-        assert_eq!(
-            choice_label(InputKind::Video, m4a),
-            "M4A — audio only (AAC)"
-        );
-        assert_eq!(choice_label(InputKind::Audio, m4a), "M4A (AAC)");
         let flac = OutputFormat::Audio(AudioFormat::Flac);
-        assert_eq!(
-            choice_label(InputKind::Video, flac),
-            "FLAC — audio only (lossless)"
-        );
-        assert_eq!(choice_label(InputKind::Audio, flac), "FLAC");
         assert!(ignores_quality(flac) && ignores_resolution(flac));
         assert!(!ignores_resolution(OutputFormat::Video(
             VideoFormat::WebmVp9

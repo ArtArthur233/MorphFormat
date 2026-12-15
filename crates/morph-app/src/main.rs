@@ -5,17 +5,19 @@
 mod queue;
 
 use morph_core::video::{audio_available, h264_available};
-use morph_core::{AudioFormat, ImageFormat, InputKind, Metadata};
+use morph_core::{AudioFormat, ImageFormat, InputKind, Metadata, OutputFormat};
 use queue::{
-    choice_label, choices, format_label, ignores_quality, ignores_resolution, kind_label,
-    run_summary, Queue, Settings, Status,
+    choices, format_label, ignores_quality, ignores_resolution, kind_label, run_summary, Queue,
+    Settings, Status,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
-const ROW_H: f32 = 32.0;
+const ROW_H: f32 = 52.0;
+/// Size of the bottom bar's buttons (Convert, Cancel, Open output folder).
+const BIG: egui::Vec2 = egui::vec2(170.0, 40.0);
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x1F, 0x6F, 0xEB);
 
 fn main() -> eframe::Result {
@@ -24,8 +26,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
-            .with_inner_size([980.0, 620.0])
-            .with_min_inner_size([760.0, 440.0]),
+            .with_inner_size([1080.0, 720.0])
+            .with_min_inner_size([820.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -161,185 +163,306 @@ impl App {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
-        ui.heading("Settings");
-        ui.add_space(12.0);
+        ui.heading("Convert to");
+        ui.add_space(8.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Leave room for the value box ("100 %") so sliders never overflow the panel.
-            ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(80.0);
-            ui.spacing_mut().item_spacing.y = 4.0; // label to control; groups get +12
+            // Leave room for the value box ("100 %") and the card margins.
+            ui.spacing_mut().slider_width = (ui.available_width() - 84.0).max(80.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
             let mut shown = Vec::new();
             let q = &self.queue;
+            let empty = q.items.is_empty();
+            let video_build = cfg!(feature = "video");
             let image = InputKind::Image(ImageFormat::Png);
-            let only_images = !q.has_kind(InputKind::Video) && !q.has_kind(InputKind::Audio);
             for kind in [image, InputKind::Video, InputKind::Audio] {
-                if !q.has_kind(kind) && !(kind == image && only_images) {
-                    continue; // show only lists relevant to the queue (images when empty)
+                let n = q.count_kind(kind);
+                // Empty queue: every task this build can do; otherwise only the queue's kinds.
+                if (kind != image && !video_build) || (n == 0 && !empty) {
+                    continue;
                 }
-                let (label, sel) = match kind {
-                    InputKind::Video => ("Video format", &mut s.video_format),
-                    InputKind::Audio => ("Audio format", &mut s.audio_format),
-                    InputKind::Image(_) => ("Image format", &mut s.image_format),
+                let (name, sel) = match kind {
+                    InputKind::Video => ("Videos", &mut s.video_format),
+                    InputKind::Audio => ("Audio", &mut s.audio_format),
+                    InputKind::Image(_) => ("Images", &mut s.image_format),
                 };
-                if kind == InputKind::Audio {
+                card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        section(ui, label, !shown.is_empty());
-                        help(
-                            ui,
-                            "M4A (AAC), Opus and MP3 are compressed: the bitrate follows \
-                             the source file, up to 320 kbit/s (256 kbit/s for Opus).\n\
-                             WAV is uncompressed and FLAC is lossless: no quality is lost, \
-                             but the files are larger.\n\
-                             To keep only the sound of a video, pick an audio format \
-                             in the video list.",
-                        );
-                    });
-                } else {
-                    section(ui, label, !shown.is_empty());
-                }
-                let opts = choices(kind);
-                if !opts.contains(sel) {
-                    if let Some(f) = opts.first() {
-                        *sel = *f; // e.g. MP4 default hidden when no H.264 encoder
-                    }
-                }
-                egui::ComboBox::from_id_salt(label)
-                    .selected_text(choice_label(kind, *sel))
-                    .show_ui(ui, |ui| {
-                        for f in opts {
-                            ui.selectable_value(sel, f, choice_label(kind, f));
-                        }
-                    });
-                let video_build = cfg!(feature = "video");
-                if kind == InputKind::Video && video_build && !h264_available() {
-                    ui.label(
-                        egui::RichText::new("MP4 unavailable: no H.264 encoder on this system")
-                            .small()
-                            .weak(),
-                    );
-                }
-                if kind != image && video_build && !audio_available(AudioFormat::Mp3) {
-                    ui.label(
-                        egui::RichText::new("MP3 unavailable: no MP3 encoder in this build")
-                            .small()
-                            .weak(),
-                    );
-                }
-                shown.push(*sel);
-            }
-
-            section(ui, "Quality", true);
-            let unused: Vec<&str> = shown
-                .iter()
-                .filter(|f| ignores_quality(**f))
-                .map(|f| format_label(*f))
-                .collect();
-            let unused_all = !shown.is_empty() && unused.len() == shown.len();
-            ui.add_enabled(!unused_all, egui::Slider::new(&mut s.quality, 1..=100))
-                .on_disabled_hover_text(format!("Not used for {}", unused.join(" / ")));
-
-            section(ui, "Resolution", true);
-            let no_size = !shown.is_empty() && shown.iter().all(|f| ignores_resolution(*f));
-            ui.add_enabled_ui(!no_size, |ui| {
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("resolution")
-                        .selected_text(resolution_label(s.resolution))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut s.resolution, None, resolution_label(None));
-                            for r in RESOLUTIONS {
-                                ui.selectable_value(
-                                    &mut s.resolution,
-                                    Some(r),
-                                    resolution_label(Some(r)),
+                        kind_badge(ui, kind, 28.0);
+                        ui.label(egui::RichText::new(name).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if kind == InputKind::Audio {
+                                help(
+                                    ui,
+                                    "M4A (AAC), Opus and MP3 are compressed: the bitrate \
+                                     follows the source file, up to 320 kbit/s (256 kbit/s \
+                                     for Opus).\nWAV is uncompressed and FLAC is lossless: \
+                                     no quality is lost, but the files are larger.",
                                 );
                             }
+                            if n > 0 {
+                                let files = if n == 1 {
+                                    "1 file".into()
+                                } else {
+                                    format!("{n} files")
+                                };
+                                ui.label(egui::RichText::new(files).small().weak());
+                            }
                         });
-                    help(
-                        ui,
-                        "Keep original: the size does not change.\n\
-                     Otherwise the size is set by the shorter side, like video quality \
-                     on YouTube.\n\
-                     720p: a 1920 × 1080 video becomes 1280 × 720; \
-                     a vertical phone video becomes 720 × 1280.\n\
-                     Files already smaller are left as they are.",
-                    );
-                })
-            })
-            .response
-            .on_disabled_hover_text("Not used for audio or MKV (no re-encoding)");
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                section(ui, "Metadata", false);
-                help(
-                    ui,
-                    "Hidden information stored inside photos (EXIF): date taken, \
-                     camera and settings, and often the GPS location where it was taken.\n\
-                     Strip: removes it, safer before sharing.\n\
-                     Keep: copies it to the converted file.",
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut s.metadata, Metadata::Strip, "Strip")
-                    .on_hover_text("Removes EXIF, GPS location, camera info");
-                ui.radio_value(&mut s.metadata, Metadata::Keep, "Keep");
-            });
-
-            section(ui, "Output folder", true);
-            let shown = s
-                .out_dir
-                .as_ref()
-                .map_or("Next to the source file".to_string(), |p| {
-                    p.display().to_string()
+                    });
+                    let all = choices(kind);
+                    if kind == InputKind::Video {
+                        // Video -> video or video -> audio: derived from the target, not stored.
+                        let audio_now = matches!(*sel, OutputFormat::Audio(_));
+                        let picked = segmented(
+                            ui,
+                            &[
+                                ("🎞 Video", "Convert to another video format"),
+                                ("🎵 Audio only", "Keep only the sound track"),
+                            ],
+                            audio_now as usize,
+                        );
+                        if let Some(to_audio) = picked.map(|i| i == 1) {
+                            if to_audio != audio_now {
+                                let first = all
+                                    .iter()
+                                    .find(|f| matches!(f, OutputFormat::Audio(_)) == to_audio);
+                                if let Some(f) = first {
+                                    *sel = *f;
+                                }
+                            }
+                        }
+                    }
+                    let audio_only =
+                        kind == InputKind::Video && matches!(*sel, OutputFormat::Audio(_));
+                    let opts: Vec<OutputFormat> = all
+                        .into_iter()
+                        .filter(|f| {
+                            kind != InputKind::Video
+                                || matches!(f, OutputFormat::Audio(_)) == audio_only
+                        })
+                        .collect();
+                    if !opts.contains(sel) {
+                        if let Some(f) = opts.first() {
+                            *sel = *f; // e.g. MP4 default hidden when no H.264 encoder
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        for f in opts {
+                            let chip = egui::Button::selectable(*sel == f, format_label(f))
+                                .frame_when_inactive(true)
+                                .min_size(egui::vec2(52.0, 30.0));
+                            if ui.add(chip).clicked() {
+                                *sel = f;
+                            }
+                        }
+                    });
+                    let hint = |ui: &mut egui::Ui, t: &str| {
+                        ui.label(egui::RichText::new(t).small().weak());
+                    };
+                    if kind == InputKind::Video && !audio_only {
+                        hint(ui, "MKV keeps the original quality and is the fastest.");
+                        if !h264_available() {
+                            hint(ui, "MP4 unavailable: no H.264 encoder on this system");
+                        }
+                    }
+                    if audio_only {
+                        hint(ui, "Keeps only the sound track.");
+                    }
+                    if (audio_only || kind == InputKind::Audio)
+                        && !audio_available(AudioFormat::Mp3)
+                    {
+                        hint(ui, "MP3 unavailable: no MP3 encoder in this build");
+                    }
                 });
-            ui.add(egui::Label::new(shown).truncate());
-            ui.horizontal(|ui| {
-                if ui.button("Choose…").clicked() {
-                    s.out_dir = rfd::FileDialog::new().pick_folder().or(s.out_dir.take());
+                shown.push(*sel);
+            }
+            if empty && video_build {
+                ui.label(
+                    egui::RichText::new("Once you add files, only the matching cards stay.")
+                        .small()
+                        .weak(),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.heading("Options");
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                section(ui, "Quality", false);
+                let unused: Vec<&str> = shown
+                    .iter()
+                    .filter(|f| ignores_quality(**f))
+                    .map(|f| format_label(*f))
+                    .collect();
+                let unused_all = !shown.is_empty() && unused.len() == shown.len();
+                ui.add_enabled(!unused_all, egui::Slider::new(&mut s.quality, 1..=100))
+                    .on_disabled_hover_text(format!("Not used for {}", unused.join(" / ")));
+
+                ui.add_space(8.0);
+                section(ui, "Resolution", false);
+                let no_size = !shown.is_empty() && shown.iter().all(|f| ignores_resolution(*f));
+                ui.add_enabled_ui(!no_size, |ui| {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("resolution")
+                            .width(ui.available_width() - 36.0)
+                            .selected_text(resolution_label(s.resolution))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut s.resolution,
+                                    None,
+                                    resolution_label(None),
+                                );
+                                for r in RESOLUTIONS {
+                                    ui.selectable_value(
+                                        &mut s.resolution,
+                                        Some(r),
+                                        resolution_label(Some(r)),
+                                    );
+                                }
+                            });
+                        help(
+                            ui,
+                            "Keep original: the size does not change.\n\
+                             Otherwise the size is set by the shorter side, like video \
+                             quality on YouTube.\n\
+                             720p: a 1920 × 1080 video becomes 1280 × 720; \
+                             a vertical phone video becomes 720 × 1280.\n\
+                             Files already smaller are left as they are.",
+                        );
+                    })
+                })
+                .response
+                .on_disabled_hover_text("Not used for audio or MKV (no re-encoding)");
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    section(ui, "Metadata", false);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        help(
+                            ui,
+                            "Hidden information stored inside photos (EXIF): date taken, \
+                             camera and settings, and often the GPS location where it was \
+                             taken.\nStrip: removes it, safer before sharing.\n\
+                             Keep: copies it to the converted file.\n\
+                             Videos and audio follow the same choice (location, tags).",
+                        );
+                    });
+                });
+                let keep = (s.metadata == Metadata::Keep) as usize;
+                let picked = segmented(
+                    ui,
+                    &[
+                        ("Strip", "Removes EXIF, GPS location, camera info"),
+                        ("Keep", "Copies it to the converted file"),
+                    ],
+                    keep,
+                );
+                if let Some(i) = picked {
+                    s.metadata = [Metadata::Strip, Metadata::Keep][i];
                 }
-                if s.out_dir.is_some() && ui.button("Reset").clicked() {
-                    s.out_dir = None;
-                }
+
+                ui.add_space(8.0);
+                section(ui, "Output folder", false);
+                let folder = s
+                    .out_dir
+                    .as_ref()
+                    .map_or("Next to the originals".to_string(), |p| {
+                        p.display().to_string()
+                    });
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Choose…").clicked() {
+                            s.out_dir = rfd::FileDialog::new().pick_folder().or(s.out_dir.take());
+                        }
+                        if s.out_dir.is_some()
+                            && ui
+                                .button("Reset")
+                                .on_hover_text("Save next to the original files")
+                                .clicked()
+                        {
+                            s.out_dir = None;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label("📁");
+                            ui.add(egui::Label::new(folder.as_str()).truncate())
+                                .on_hover_text(folder.as_str());
+                        });
+                    });
+                });
             });
         });
     }
 
     fn drop_zone(&mut self, ui: &mut egui::Ui) {
-        let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        let p = pal(ui.visuals().dark_mode);
+        let video = cfg!(feature = "video");
         let mut formats = String::from("Images: PNG, JPEG, WebP, GIF, BMP");
         if cfg!(feature = "heic") {
             formats.push_str(", HEIC");
         }
-        if cfg!(feature = "video") {
-            formats.push_str(" · Videos: MP4, MOV, MKV, WebM, AVI");
-            formats.push_str(" · Audio: MP3, WAV, FLAC, OGG, Opus, M4A, AAC");
+        if video {
+            formats.push_str("\nVideos: MP4, MOV, MKV, WebM, AVI");
+            formats.push_str("\nAudio: MP3, WAV, FLAC, OGG, Opus, M4A, AAC");
         }
-        ui.add_space((ui.available_height() / 2.0 - 110.0).max(0.0));
+        // Dashed rounded outline around the whole central area: the drop target.
+        let zone = ui.available_rect_before_wrap();
+        let mut outline = Vec::new();
+        egui::epaint::tessellator::path::rounded_rectangle(
+            &mut outline,
+            egui::epaint::RoundedRect::new(zone.shrink(1.0), 14.0),
+        );
+        outline.push(outline[0]);
+        ui.painter().rect_filled(zone, 14.0, p.card);
+        ui.painter().extend(egui::Shape::dashed_line(
+            &outline,
+            egui::Stroke::new(1.5, p.border_strong),
+            8.0,
+            6.0,
+        ));
+        ui.add_space((zone.height() / 2.0 - if video { 170.0 } else { 140.0 }).max(16.0));
         ui.vertical_centered(|ui| {
-            egui::Frame::new()
-                .stroke(egui::Stroke::new(1.5, border))
-                .corner_radius(8)
-                .inner_margin(32)
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new("Drop images, videos, audio or folders").size(18.0),
-                        );
-                        ui.label(egui::RichText::new(formats).weak());
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button("Add files…")
-                                .on_hover_text("Add files (Ctrl+O)")
-                                .clicked()
-                            {
-                                self.add_files_dialog();
-                            }
-                            if ui.button("Add folder…").clicked() {
-                                self.add_folder_dialog();
-                            }
-                        });
-                    });
-                });
+            ui.horizontal(|ui| {
+                let kinds: &[InputKind] = if video {
+                    &[
+                        InputKind::Image(ImageFormat::Png),
+                        InputKind::Video,
+                        InputKind::Audio,
+                    ]
+                } else {
+                    &[InputKind::Image(ImageFormat::Png)]
+                };
+                let w = kinds.len() as f32 * 56.0 - 12.0;
+                ui.add_space((ui.available_width() - w) / 2.0);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for &k in kinds {
+                    kind_badge(ui, k, 44.0);
+                }
+            });
+            ui.add_space(12.0);
+            let what = if video {
+                "Drop photos, videos, audio or folders here"
+            } else {
+                "Drop images or folders here"
+            };
+            ui.label(egui::RichText::new(what).size(20.0).strong());
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("or pick them from your computer").weak());
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let w = 2.0 * 140.0 + 8.0;
+                ui.add_space((ui.available_width() - w) / 2.0);
+                let add = primary_button("+  Add files…", egui::vec2(140.0, 36.0));
+                if ui.add(add).on_hover_text("Add files (Ctrl+O)").clicked() {
+                    self.add_files_dialog();
+                }
+                let folder = egui::Button::new("📁  Add folder…").min_size(egui::vec2(140.0, 36.0));
+                if ui.add(folder).clicked() {
+                    self.add_folder_dialog();
+                }
+            });
+            ui.add_space(18.0);
+            ui.label(egui::RichText::new(formats).small().weak());
         });
     }
 
@@ -349,72 +472,101 @@ impl App {
             return;
         }
         let running = self.run.is_some();
-        let link = ui.visuals().hyperlink_color;
         let rtl = egui::Layout::right_to_left(egui::Align::Center);
         let ltr = egui::Layout::left_to_right(egui::Align::Center);
         ui.horizontal(|ui| {
+            ui.heading("Files");
+            let n = self.queue.items.len();
+            ui.label(egui::RichText::new(n.to_string()).weak());
             ui.with_layout(rtl, |ui| {
-                let clear = egui::Button::new(egui::RichText::new("Clear finished").color(link))
-                    .frame(false);
+                if ui
+                    .add_enabled(!running, egui::Button::new("📁  Add folder…"))
+                    .clicked()
+                {
+                    self.add_folder_dialog();
+                }
+                if ui
+                    .add_enabled(!running, egui::Button::new("+  Add files…"))
+                    .on_hover_text("Add files (Ctrl+O)")
+                    .clicked()
+                {
+                    self.add_files_dialog();
+                }
+                let clear = egui::Button::new("Clear finished").frame(false);
                 if ui
                     .add_enabled(!running && self.queue.has_finished(), clear)
+                    .on_hover_text("Remove converted and failed files from the list")
                     .clicked()
                 {
                     self.queue.clear_finished();
                 }
-                ui.with_layout(ltr, |ui| {
-                    let n = self.queue.items.len();
-                    let files = if n == 1 { "file" } else { "files" };
-                    ui.label(egui::RichText::new(format!("{n} {files}")).strong());
-                    ui.add(egui::Label::new(egui::RichText::new(&self.notice).weak()).truncate());
-                });
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
         let settings = &self.settings;
         let mut remove = None;
-        let dark = ui.visuals().dark_mode;
-        let (ok_color, err_color) = (pal(dark).success, ui.visuals().error_fg_color);
-        let stripe = ui.visuals().faint_bg_color;
+        let p = pal(ui.visuals().dark_mode);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (n, item) in self.queue.items.iter().enumerate() {
-                let fill = if n % 2 == 1 {
-                    stripe
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for item in &self.queue.items {
                 egui::Frame::new()
-                    .fill(fill)
-                    .corner_radius(4)
-                    .inner_margin(egui::Margin::symmetric(8, 0))
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(10, 0))
                     .show(ui, |ui| {
                         let size = egui::vec2(ui.available_width(), ROW_H);
                         ui.allocate_ui_with_layout(size, rtl, |ui| {
-                            let rm = egui::Button::new("✕").min_size(egui::vec2(24.0, 24.0));
+                            let rm = egui::Button::new(egui::RichText::new("✕").weak())
+                                .frame(false)
+                                .min_size(egui::vec2(28.0, 28.0));
                             if ui
                                 .add_enabled(!running, rm)
-                                .on_hover_text("Remove")
-                                .on_disabled_hover_text("Remove")
+                                .on_hover_text("Remove from the list")
+                                .on_disabled_hover_text("Remove from the list")
                                 .clicked()
                             {
                                 remove = Some(item.id);
                             }
-                            ui.allocate_ui_with_layout(egui::vec2(160.0, ROW_H), rtl, |ui| {
-                                status_ui(ui, &item.status, ok_color, err_color)
-                            });
-                            ui.allocate_ui_with_layout(egui::vec2(80.0, ROW_H), ltr, |ui| {
-                                let t = format_label(settings.target(item.kind));
-                                ui.add(egui::Label::new(format!("→ {t}")).truncate());
-                            });
-                            ui.allocate_ui_with_layout(egui::vec2(90.0, ROW_H), ltr, |ui| {
-                                ui.add(egui::Label::new(kind_label(item.kind)).truncate());
+                            ui.allocate_ui_with_layout(egui::vec2(150.0, ROW_H), rtl, |ui| {
+                                status_ui(ui, &item.status, p.success, p.error)
                             });
                             ui.with_layout(ltr, |ui| {
-                                let name =
-                                    item.path.file_name().unwrap_or_default().to_string_lossy();
-                                ui.add(egui::Label::new(name).truncate());
+                                kind_badge(ui, item.kind, 32.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add_space(8.0); // centres the two lines in the row
+                                    let name =
+                                        item.path.file_name().unwrap_or_default().to_string_lossy();
+                                    ui.add(egui::Label::new(name).truncate());
+                                    let sub = match &item.status {
+                                        Status::Done(out) => egui::RichText::new(format!(
+                                            "Saved as {}",
+                                            out.file_name().unwrap_or_default().to_string_lossy()
+                                        ))
+                                        .weak(),
+                                        Status::Failed(msg) => {
+                                            egui::RichText::new(msg).color(p.error)
+                                        }
+                                        _ => egui::RichText::new(format!(
+                                            "{} → {}",
+                                            kind_label(item.kind),
+                                            format_label(settings.target(item.kind))
+                                        ))
+                                        .weak(),
+                                    };
+                                    let r = ui.add(egui::Label::new(sub.small()).truncate());
+                                    match &item.status {
+                                        Status::Done(out) => {
+                                            r.on_hover_text(out.display().to_string());
+                                        }
+                                        Status::Failed(msg) => {
+                                            r.on_hover_text(msg);
+                                        }
+                                        _ => {}
+                                    }
+                                });
                             });
                         });
                     });
@@ -441,42 +593,34 @@ impl App {
             let total = run.ids.len().max(1);
             let current = (progress.floor() as usize + 1).min(total);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Cancel").on_hover_text("Cancel (Esc)").clicked() {
+                ui.visuals_mut().extreme_bg_color = pal(ui.visuals().dark_mode).border;
+                let cancel = egui::Button::new("Cancel").min_size(BIG);
+                if ui.add(cancel).on_hover_text("Cancel (Esc)").clicked() {
                     run.cancel.store(true, Ordering::Relaxed);
                 }
                 ui.add(
                     egui::ProgressBar::new(progress / total as f32)
                         .desired_width(ui.available_width())
+                        .desired_height(BIG.y)
+                        .corner_radius(8)
                         .text(format!("Converting {current} of {total}…")),
                 );
             });
             return;
         }
         ui.horizontal(|ui| {
-            if !self.queue.items.is_empty() {
-                if ui
-                    .button("Add files…")
-                    .on_hover_text("Add files (Ctrl+O)")
-                    .clicked()
-                {
-                    self.add_files_dialog();
-                }
-                if ui.button("Add folder…").clicked() {
-                    self.add_folder_dialog();
-                }
-            }
+            egui::widgets::global_theme_preference_buttons(ui);
+            ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can = !self.queue.runnable().is_empty();
-                let go = egui::Button::new(
-                    egui::RichText::new("Convert")
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(ACCENT)
-                .min_size(egui::vec2(140.0, 36.0));
+                let n = self.queue.runnable().len();
+                let text = match n {
+                    0 => "Convert".to_string(),
+                    1 => "Convert 1 file".to_string(),
+                    n => format!("Convert {n} files"),
+                };
                 let tip = "Convert (Ctrl+Enter)";
                 if ui
-                    .add_enabled(can, go)
+                    .add_enabled(n > 0, primary_button(&text, BIG))
                     .on_hover_text(tip)
                     .on_disabled_hover_text(tip)
                     .clicked()
@@ -484,10 +628,19 @@ impl App {
                     self.start(ctx);
                 }
                 if let Some(dir) = self.queue.last_output_dir() {
-                    if ui.button("Open output folder").clicked() {
+                    let open = egui::Button::new("📁  Open output folder").min_size(BIG);
+                    if ui.add(open).clicked() {
                         open_folder(&dir);
                     }
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = if self.notice.is_empty() {
+                        "Ctrl+O: add files · Ctrl+Enter: convert · Esc: cancel"
+                    } else {
+                        &self.notice
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(text).weak()).truncate());
+                });
             });
         });
     }
@@ -525,6 +678,68 @@ fn section(ui: &mut egui::Ui, text: &str, gap: bool) {
     ui.label(egui::RichText::new(text).small().strong().weak());
 }
 
+/// Rounded, bordered box grouping related controls, as wide as the panel.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let p = pal(ui.visuals().dark_mode);
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(10)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// Row of equal-width toggle buttons (label, tooltip), one selected; returns the clicked index.
+fn segmented(ui: &mut egui::Ui, options: &[(&str, &str)], selected: usize) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let gaps = 6.0 * (options.len() - 1) as f32;
+        let w = (ui.available_width() - gaps) / options.len() as f32;
+        for (i, (label, tip)) in options.iter().enumerate() {
+            let b = egui::Button::selectable(i == selected, *label)
+                .frame_when_inactive(true)
+                .min_size(egui::vec2(w, 30.0));
+            if ui.add(b).on_hover_text(*tip).clicked() {
+                clicked = Some(i);
+            }
+        }
+    });
+    clicked
+}
+
+/// Filled accent button for the main action of a screen.
+fn primary_button(text: &str, size: egui::Vec2) -> egui::Button<'static> {
+    let text = egui::RichText::new(text)
+        .strong()
+        .color(egui::Color32::WHITE);
+    egui::Button::new(text).fill(ACCENT).min_size(size)
+}
+
+/// Rounded square with the symbol of an input kind, tinted per kind.
+fn kind_badge(ui: &mut egui::Ui, kind: InputKind, size: f32) {
+    let p = pal(ui.visuals().dark_mode);
+    let (glyph, tint, name) = match kind {
+        InputKind::Image(_) => ("🖼", p.image, "Image"),
+        InputKind::Video => ("🎞", p.video, "Video"),
+        InputKind::Audio => ("🎵", p.audio, "Audio"),
+    };
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, size * 0.28, tint.gamma_multiply(0.16));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(size * 0.5),
+        tint,
+    );
+    r.on_hover_text(name);
+}
+
 /// Status cell: symbol + word, so colour is never the only cue.
 fn status_ui(ui: &mut egui::Ui, status: &Status, ok: egui::Color32, err: egui::Color32) {
     match status {
@@ -532,26 +747,30 @@ fn status_ui(ui: &mut egui::Ui, status: &Status, ok: egui::Color32, err: egui::C
             ui.label(egui::RichText::new("• Waiting").weak());
         }
         Status::Running(p) => {
+            // Progress track: the default (white in light mode) vanishes on cards.
+            ui.visuals_mut().extreme_bg_color = pal(ui.visuals().dark_mode).border;
             ui.add(
                 egui::ProgressBar::new(*p)
                     .desired_width(ui.available_width())
+                    .corner_radius(6)
                     .show_percentage(),
             );
         }
         Status::Done(path) => {
-            if ui.button("Show").clicked() {
+            let show = ui
+                .button("Show")
+                .on_hover_text("Open the folder of the converted file");
+            if show.clicked() {
                 if let Some(dir) = path.parent() {
                     open_folder(dir);
                 }
             }
-            let out = path.file_name().unwrap_or_default().to_string_lossy();
-            let text = egui::RichText::new(format!("✔ Done → {out}")).color(ok);
-            ui.add(egui::Label::new(text).truncate())
+            ui.label(egui::RichText::new("✓ Done").strong().color(ok))
                 .on_hover_text(path.display().to_string());
         }
         Status::Failed(msg) => {
-            let text = egui::RichText::new(format!("⚠ Failed: {msg}")).color(err);
-            ui.add(egui::Label::new(text).truncate()).on_hover_text(msg);
+            ui.label(egui::RichText::new("✗ Failed").strong().color(err))
+                .on_hover_text(msg);
         }
     }
 }
@@ -559,40 +778,56 @@ fn status_ui(ui: &mut egui::Ui, status: &Status, ok: egui::Color32, err: egui::C
 struct Palette {
     central: egui::Color32,
     side: egui::Color32,
+    card: egui::Color32,
     stripe: egui::Color32,
     border: egui::Color32,
+    /// Drop-zone outline: more visible than card borders.
+    border_strong: egui::Color32,
     text: egui::Color32,
     weak: egui::Color32,
     link: egui::Color32,
     success: egui::Color32,
     error: egui::Color32,
+    image: egui::Color32,
+    video: egui::Color32,
+    audio: egui::Color32,
 }
 
 fn pal(dark: bool) -> Palette {
     let c = |h: u32| egui::Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
     if dark {
         Palette {
-            central: c(0x17181A),
-            side: c(0x1F2023),
+            central: c(0x16171A),
+            side: c(0x1D1F23),
+            card: c(0x24272C),
             stripe: c(0x222428),
-            border: c(0x34373C),
+            border: c(0x33363C),
+            border_strong: c(0x4A4F57),
             text: c(0xE6E8EB),
             weak: c(0xA0A6AE),
             link: c(0x6CA6FF),
             success: c(0x3FB950),
             error: c(0xF85149),
+            image: c(0x3DD6B5),
+            video: c(0xB18CFF),
+            audio: c(0xFFAA4D),
         }
     } else {
         Palette {
-            central: c(0xFFFFFF),
-            side: c(0xF6F7F9),
+            central: c(0xF4F5F7),
+            side: c(0xFAFBFC),
+            card: c(0xFFFFFF),
             stripe: c(0xF2F4F7),
-            border: c(0xD8DCE1),
+            border: c(0xDDE1E6),
+            border_strong: c(0xA9B0BA),
             text: c(0x1F2328),
             weak: c(0x5C6370),
             link: c(0x0B5CD5),
             success: c(0x1A7F37),
             error: c(0xCF222E),
+            image: c(0x0B7A63),
+            video: c(0x6B3FD0),
+            audio: c(0xB25400),
         }
     }
 }
@@ -697,24 +932,27 @@ impl eframe::App for App {
             }
         }
 
-        let side = pal(ctx.theme() == egui::Theme::Dark).side;
+        let p = pal(ctx.theme() == egui::Theme::Dark);
+        let side = p.side;
         // Bottom first so the bar spans the full width.
         egui::Panel::bottom("actions")
             .frame(
                 egui::Frame::new()
                     .fill(side)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| self.bottom_bar(ui, &ctx));
 
         egui::Panel::right("settings")
-            .exact_size(280.0)
+            .exact_size(320.0)
             .frame(egui::Frame::new().fill(side).inner_margin(16))
             .show(ui, |ui| {
                 ui.add_enabled_ui(!running, |ui| self.settings_ui(ui));
             });
 
-        egui::CentralPanel::default_margins().show(ui, |ui| self.queue_ui(ui));
+        egui::CentralPanel::no_frame()
+            .frame(egui::Frame::new().fill(p.central).inner_margin(16))
+            .show(ui, |ui| self.queue_ui(ui));
 
         if hovering {
             let rect = ctx.content_rect();
