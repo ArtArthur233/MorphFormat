@@ -67,7 +67,7 @@ Morph-Format is free and open source, under your choice of the [MIT](LICENSE-MIT
 
 It is provided as is, **without warranty of any kind**: the authors are not liable for any damage, including damaged or lost files. Keep your originals until you have checked the results.
 
-Morph-Format uses FFmpeg and libheif (LGPL licence), shipped as separate, replaceable files. Details: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and [docs/licences.md](docs/licences.md).
+Morph-Format uses FFmpeg, LAME and libheif (LGPL licence), shipped as separate, replaceable files. Details: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and [docs/licences.md](docs/licences.md).
 
 ## Build from source
 
@@ -78,4 +78,4 @@ cargo run -p morph-app                           # images only, pure Rust
 cargo run -p morph-app --features heic,video     # adds HEIC, video and audio (needs FFmpeg and libheif)
 ```
 
-Native libraries: [Building FFmpeg](docs/build-ffmpeg.md) and [Building libheif](docs/build-libheif.md). Windows installer: [Packaging](docs/packaging.md).
+Native libraries on Windows: download `morph-deps-<version>-windows-x64.zip` from the [Releases page](https://github.com/ArtArthur233/MorphFormat/releases) and extract it next to the repository folder, so you don't have to compile FFmpeg (details in [Packaging](docs/packaging.md)). To build them yourself: [Building FFmpeg](docs/build-ffmpeg.md) and [Building libheif](docs/build-libheif.md). Windows installer: [Packaging](docs/packaging.md).

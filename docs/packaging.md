@@ -9,7 +9,11 @@ Produces an **NSIS installer** (`.exe`) in `dist/`, with HEIC and video enabled.
 - Visual Studio Build Tools. They provide `dumpbin`, which the script uses to check the DLLs.
 - LLVM (`winget install LLVM.LLVM`).
 - cargo-packager: `cargo install cargo-packager --locked`. It is MIT/Apache, and downloads NSIS on first run, so it needs network access once.
-- A `morph-deps` folder. By default it is a `morph-deps` folder next to the repository folder; you can override it with the `MORPH_DEPS` variable or with the `-FfmpegDir`, `-HeifDir` and `-VcpkgRoot` parameters. It must contain:
+- A `morph-deps` folder. **Quickest:** download `morph-deps-<version>-windows-x64.zip` from the
+  [release](https://github.com/ArtArthur233/MorphFormat/releases) of the version you build and extract it next to the
+  repository folder (it gives `morph-deps\ffmpeg`, `heif`, `vcpkg-root`, already laid out as below; in the zip,
+  `vcpkg-root\installed\x64-windows` is a plain copy of `heif\` instead of a junction, which works the same).
+  To build it yourself instead: by default it is a `morph-deps` folder next to the repository folder; you can override it with the `MORPH_DEPS` variable or with the `-FfmpegDir`, `-HeifDir` and `-VcpkgRoot` parameters. It must contain:
   - `ffmpeg\`: the vcpkg `x64-windows` tree of the LGPL FFmpeg build ([build-ffmpeg.md](build-ffmpeg.md)). A manifest install with `--x-install-root=<dir>` gives `<dir>\x64-windows`: copy it here;
   - `heif\`: the vcpkg `x64-windows` tree of libheif + libde265 ([build-libheif.md](build-libheif.md)). With the manifest install above, copy only the files listed in `<dir>\vcpkg\info\libheif_*.list` and `libde265_*.list` (paths are relative to `<dir>`);
   - `vcpkg-root\`: a minimal vcpkg root read by `libheif-sys`. It holds:

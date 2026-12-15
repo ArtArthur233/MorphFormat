@@ -5578,8 +5578,8 @@ SOFTWARE.
 
 Used by:
 
-- [morph-app 0.1.0](https://crates.io/crates/morph-app)
-- [morph-core 0.1.0](https://crates.io/crates/morph-core)
+- [morph-app 0.2.0](https://crates.io/crates/morph-app)
+- [morph-core 0.2.0](https://crates.io/crates/morph-core)
 - [accesskit 0.25.2](https://github.com/AccessKit/accesskit)
 - [accesskit_atspi_common 0.21.1](https://github.com/AccessKit/accesskit)
 - [accesskit_consumer 0.39.2](https://github.com/AccessKit/accesskit)
