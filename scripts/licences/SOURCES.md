@@ -35,7 +35,7 @@ Morph-Format uses FFmpeg; it is not endorsed or distributed by the FFmpeg projec
 - MP3 encoder used by FFmpeg (`libmp3lame`), linked dynamically: a separate, replaceable DLL.
 - Source code: https://sourceforge.net/projects/lame/files/lame/3.100/lame-3.100.tar.gz
   (project page: https://lame.sourceforge.io/)
-- Built with the vcpkg `mp3lame` port 3.100 (triplet `x64-windows`, https://github.com/microsoft/vcpkg/tree/master/ports/mp3lame).
+- Built with the vcpkg `mp3lame` port 3.100#17 (triplet `x64-windows`, https://github.com/microsoft/vcpkg/tree/master/ports/mp3lame).
 
 ## libheif 1.23.7 (LGPL v3 or later)
 
