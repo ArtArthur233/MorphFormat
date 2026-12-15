@@ -37,6 +37,36 @@ cargo test  -p morph-core --features video
 `vcpkg_installed/` is created in the repository root; it is build output, do not commit it
 (`--x-install-root=<dir>` puts it elsewhere; then point `FFMPEG_DIR` at `<dir>\x64-windows`).
 
+**Tip for machines with about 16 GB of RAM.** vcpkg builds the debug and release variants and runs
+one compiler per core, which can exhaust the memory (the build gets killed). Cap the parallelism and
+build the release variant only. We never use the debug libraries. The overlay triplet keeps the name
+`x64-windows`, so all the paths in these docs stay valid. The build takes about 25 minutes:
+
+```powershell
+$env:VCPKG_MAX_CONCURRENCY = "3"
+New-Item -ItemType Directory -Force C:\vcpkg-triplets | Out-Null
+Copy-Item C:\vcpkg\triplets\x64-windows.cmake C:\vcpkg-triplets\
+Add-Content C:\vcpkg-triplets\x64-windows.cmake "`nset(VCPKG_BUILD_TYPE release)"
+C:\vcpkg\vcpkg.exe install --triplet x64-windows --overlay-triplets=C:\vcpkg-triplets `
+  --x-manifest-root=<repo> --x-install-root=<dir>          # run it from anywhere, e.g. outside the repo
+```
+
+If a build is killed, delete `C:\vcpkg\buildtrees\<port>` before retrying.
+
+**Pin FFmpeg to 9.0.x.** `ffmpeg-sys-next` 9.0.x does not build against FFmpeg 9.1, which a fresh vcpkg
+clone installs (bindgen fails on `libavutil/hwcontext_cuda.h`: `unknown type name 'CUarray'`). Release
+builds use the vcpkg port **9.0.2#4**. Extract it from vcpkg's history and pass it as an overlay port
+(`vcpkg.json` stays unchanged):
+
+```powershell
+git -C C:\vcpkg fetch --unshallow --filter=blob:none        # once: the clone above is shallow
+New-Item -ItemType Directory -Force C:\vcpkg-overlay\ffmpeg | Out-Null
+git -C C:\vcpkg archive fa1384deae5927f1edd5f06631b1db355235a97b | tar -x -C C:\vcpkg-overlay\ffmpeg
+# then add to the install command:  --overlay-ports=C:\vcpkg-overlay\ffmpeg
+```
+
+(`fa1384de...` is the `git-tree` of `ffmpeg` 9.0.2 port-version 4 in `C:\vcpkg\versions\f-\ffmpeg.json`.)
+
 ## Linux (Debian/Ubuntu)
 
 ```sh
@@ -94,7 +124,7 @@ ffmpeg -encoders | grep -E "libvpx-vp9|libaom-av1|libopus"   # all three must be
 Without the binary, the library tells the same thing: `avcodec_license()` returns
 `"LGPL version 2.1 or later"` for an LGPL build (`"GPL version 2 or later"` otherwise). On Windows the
 DLL itself carries it: `Select-String -Path vcpkg_installed\x64-windows\bin\avcodec-*.dll -Pattern "LGPL version","--enable-gpl" -Encoding ascii`
-must match only the first. (Checked on the vcpkg build above: LGPL 2.1, configured with libaom, dav1d, opus, vpx only.)
+must match only the first. The `--enable-lib...` list is in the same DLL (`-Pattern "--enable-[a-z0-9_-]+"`): it must show `--enable-libmp3lame` (MP3 output) and never `--enable-libx264`/`--enable-libx265`. (Checked on the vcpkg build above: LGPL 2.1, configured with libaom, dav1d, opus, vpx only.)
 
 ## Checks
 

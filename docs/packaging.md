@@ -10,11 +10,11 @@ Produces an **NSIS installer** (`.exe`) in `dist/`, with HEIC and video enabled.
 - LLVM (`winget install LLVM.LLVM`).
 - cargo-packager: `cargo install cargo-packager --locked`. It is MIT/Apache, and downloads NSIS on first run, so it needs network access once.
 - A `morph-deps` folder. By default it is a `morph-deps` folder next to the repository folder; you can override it with the `MORPH_DEPS` variable or with the `-FfmpegDir`, `-HeifDir` and `-VcpkgRoot` parameters. It must contain:
-  - `ffmpeg\`: the vcpkg `x64-windows` tree of the LGPL FFmpeg build ([build-ffmpeg.md](build-ffmpeg.md));
-  - `heif\`: the vcpkg `x64-windows` tree of libheif + libde265 ([build-libheif.md](build-libheif.md));
+  - `ffmpeg\`: the vcpkg `x64-windows` tree of the LGPL FFmpeg build ([build-ffmpeg.md](build-ffmpeg.md)). A manifest install with `--x-install-root=<dir>` gives `<dir>\x64-windows`: copy it here;
+  - `heif\`: the vcpkg `x64-windows` tree of libheif + libde265 ([build-libheif.md](build-libheif.md)). With the manifest install above, copy only the files listed in `<dir>\vcpkg\info\libheif_*.list` and `libde265_*.list` (paths are relative to `<dir>`);
   - `vcpkg-root\`: a minimal vcpkg root read by `libheif-sys`. It holds:
     - an empty `.vcpkg-root` file;
-    - `installed\vcpkg`, a copy of the folder of the same name from a vcpkg install;
+    - `installed\vcpkg`, a copy of the folder of the same name from a vcpkg install (`<dir>\vcpkg` with `--x-install-root`);
     - `installed\x64-windows`, a junction to `heif\`.
 
 ## One command
