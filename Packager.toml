@@ -2,7 +2,7 @@
 name = "morph-format"
 product-name = "Morph-Format"
 identifier = "io.github.artarthur233.morph-format"
-version = "0.2.0" # must match [workspace.package] version (the script checks it)
+version = "0.3.0" # must match [workspace.package] version (the script checks it)
 description = "Local photo, video and audio converter"
 authors = ["Morph-Format contributors"]
 license-file = "LICENSE-MIT"

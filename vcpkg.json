@@ -1,6 +1,6 @@
 {
   "name": "morph-format",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Native libraries for Morph-Format on Windows (LGPL-only FFmpeg, libheif).",
   "license": "MIT OR Apache-2.0",
   "builtin-baseline": "40e3fc79b577f7f60955249d249d85b54057d4a4",
