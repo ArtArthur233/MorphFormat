@@ -7,6 +7,8 @@ mod player;
 mod queue;
 
 use morph_core::video::{audio_available, h264_available};
+#[cfg(debug_assertions)]
+use morph_core::VideoFormat;
 use morph_core::{AudioFormat, ImageFormat, InputKind, Metadata, OutputFormat};
 use queue::{
     choices, format_label, ignores_quality, ignores_resolution, kind_label, run_summary, Item,
@@ -25,11 +27,25 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x1F, 0x6F, 0xEB);
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
         .expect("embedded icon.png is valid");
+    #[allow(unused_mut)] // changed only by the debug hook
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_icon(icon)
+        .with_inner_size([1080.0, 720.0])
+        .with_min_inner_size([820.0, 520.0]);
+    // Debug hook (see `App::dev_setup`): off-screen and unfocused, to be captured with
+    // PrintWindow while someone else uses the desktop. `MORPH_DEV_SIZE=820x520` sets the size.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MORPH_DEV_OPEN").is_some() {
+        viewport = viewport.with_active(false).with_position([-4000.0, 40.0]);
+        let size = std::env::var("MORPH_DEV_SIZE").unwrap_or_default();
+        if let Some((w, h)) = size.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                viewport = viewport.with_inner_size([w, h]);
+            }
+        }
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(icon)
-            .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([820.0, 520.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -37,7 +53,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             apply_style(&cc.egui_ctx);
-            Ok(Box::<App>::default())
+            #[allow(unused_mut)]
+            let mut app = App::default();
+            #[cfg(debug_assertions)]
+            app.dev_setup(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }
@@ -78,6 +98,59 @@ impl App {
             (a, 0) => format!("{a} added"),
             (a, s) => format!("{a} added · {s} skipped (unsupported format)"),
         };
+    }
+
+    /// Debug builds only, for screenshots and checks without driving the mouse:
+    /// `MORPH_DEV_OPEN=a;b` adds files, `MORPH_DEV_THEME=light|dark`, `MORPH_DEV_VIDEO=mkv|gif`
+    /// sets the video target, `MORPH_DEV_PRESET=<name>` gives every file that EQ preset,
+    /// `MORPH_DEV_PREVIEW=<n>` previews the n-th file (`MORPH_DEV_PLAY=1` plays it,
+    /// `MORPH_DEV_FOLD=1` folds the panel), `MORPH_DEV_CONVERT=1` converts the queue.
+    #[cfg(debug_assertions)]
+    fn dev_setup(&mut self, ctx: &egui::Context) {
+        let var = |k: &str| std::env::var(k).unwrap_or_default();
+        let open = var("MORPH_DEV_OPEN");
+        if open.is_empty() {
+            return;
+        }
+        self.add(open.split(';').map(PathBuf::from).collect());
+        match var("MORPH_DEV_THEME").as_str() {
+            "light" => ctx.set_theme(egui::Theme::Light),
+            "dark" => ctx.set_theme(egui::Theme::Dark),
+            _ => {}
+        }
+        match var("MORPH_DEV_VIDEO").as_str() {
+            "mkv" => self.settings.video_format = OutputFormat::Video(VideoFormat::MkvRemux),
+            "gif" => self.settings.video_format = OutputFormat::Video(VideoFormat::Gif),
+            _ => {}
+        }
+        let preset = var("MORPH_DEV_PRESET");
+        if let Some((_, eq)) = morph_core::Equalizer::presets()
+            .iter()
+            .find(|(n, _)| *n == preset)
+        {
+            for item in &mut self.queue.items {
+                item.eq = *eq;
+            }
+        }
+        #[cfg(feature = "video")]
+        if let Some(item) = var("MORPH_DEV_PREVIEW")
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| self.queue.items.get(n))
+        {
+            self.open_player(item.id, ctx);
+            self.player_folded = var("MORPH_DEV_FOLD") == "1";
+            if let Some(p) = self
+                .player
+                .as_ref()
+                .filter(|_| var("MORPH_DEV_PLAY") == "1")
+            {
+                p.toggle();
+            }
+        }
+        if var("MORPH_DEV_CONVERT") == "1" {
+            self.start(ctx);
+        }
     }
 
     fn add_files_dialog(&mut self) {
@@ -834,15 +907,17 @@ fn kind_badge(ui: &mut egui::Ui, kind: InputKind, size: f32) {
 }
 
 /// Small "EQ" chip on rows whose file has its own equalizer.
+/// Painted at a fixed size: a frame would take the row's full height.
 fn eq_badge(ui: &mut egui::Ui, color: egui::Color32) {
-    let text = egui::RichText::new("EQ").small().strong().color(color);
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.16))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| ui.label(text))
-        .response
-        .on_hover_text("This file has its own equalizer");
+    let font = egui::FontId::proportional(12.0);
+    let galley = ui.painter().layout_no_wrap("EQ".into(), font, color);
+    let size = galley.size() + egui::vec2(12.0, 4.0);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 6.0, color.gamma_multiply(0.16));
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    r.on_hover_text("This file has its own equalizer");
 }
 
 /// Status cell: symbol + word, so colour is never the only cue.

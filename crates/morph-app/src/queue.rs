@@ -382,8 +382,10 @@ mod tests {
 
     #[test]
     fn job_carries_the_item_equalizer() {
-        let mut s = Settings::default();
-        s.quality = 70;
+        let s = Settings {
+            quality: 70,
+            ..Settings::default()
+        };
         let bass = Equalizer::presets()[1].1;
         let item = Item {
             id: 0,

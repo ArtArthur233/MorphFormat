@@ -199,7 +199,7 @@ impl Player {
         let _ = self.tx.send(Cmd::Seek(t));
     }
 
-    fn toggle(&self) {
+    pub fn toggle(&self) {
         let (playing, ended) = {
             let s = lock(&self.state);
             (s.playing, s.ended())
@@ -273,10 +273,12 @@ impl Player {
                         .min_size(egui::vec2(28.0, 28.0));
                     close = ui.add(x).on_hover_text("Close the preview").clicked();
                     let (glyph, tip) = if *collapsed {
-                        ("⏷", "Show the picture and the equalizer")
+                        ("▾", "Show the picture and the equalizer")
                     } else {
-                        ("⏶", "Hide the picture and the equalizer")
+                        ("▴", "Hide the picture and the equalizer")
                     };
+                    // Monospace: Hack has these triangles, the UI font does not.
+                    let glyph = egui::RichText::new(glyph).monospace().size(18.0);
                     let fold = egui::Button::new(glyph)
                         .frame(false)
                         .min_size(egui::vec2(28.0, 28.0));
@@ -326,10 +328,12 @@ impl Player {
         if !self.info.has_video {
             ui.painter().rect_filled(rect, 8.0, p.stripe);
             let badge = egui::Rect::from_center_size(rect.center(), egui::vec2(56.0, 56.0));
-            ui.put(badge, |ui: &mut egui::Ui| {
-                kind_badge(ui, kind, 56.0);
-                ui.response()
-            });
+            // A child Ui: `put` would move this row's cursor back over the screen.
+            kind_badge(
+                &mut ui.new_child(egui::UiBuilder::new().max_rect(badge)),
+                kind,
+                56.0,
+            );
             return;
         }
         ui.painter().rect_filled(rect, 8.0, egui::Color32::BLACK);
@@ -345,15 +349,29 @@ impl Player {
     /// Play/pause, the seekable timeline and "current / duration".
     fn transport(&self, ui: &mut egui::Ui, pos: f64, playing: bool) {
         ui.horizontal(|ui| {
-            let (glyph, tip) = if playing {
-                ("⏸", "Pause")
-            } else {
-                ("▶", "Play")
-            };
-            let play = egui::Button::new(egui::RichText::new(glyph).color(egui::Color32::WHITE))
+            let tip = if playing { "Pause" } else { "Play" };
+            let play = egui::Button::new("")
                 .fill(ACCENT)
                 .min_size(egui::vec2(36.0, 30.0));
-            if ui.add(play).on_hover_text(tip).clicked() {
+            let r = ui.add(play);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+            // Painted: the bundled fonts have no pause symbol.
+            let (c, white) = (r.rect.center(), egui::Color32::WHITE);
+            if playing {
+                for dx in [-3.5, 3.5] {
+                    let bar = egui::Rect::from_center_size(
+                        c + egui::vec2(dx, 0.0),
+                        egui::vec2(4.0, 13.0),
+                    );
+                    ui.painter().rect_filled(bar, 1.0, white);
+                }
+            } else {
+                let tri =
+                    [(-4.0, -7.0), (7.0, 0.0), (-4.0, 7.0)].map(|(x, y)| c + egui::vec2(x, y));
+                let shape = egui::Shape::convex_polygon(tri.to_vec(), white, egui::Stroke::NONE);
+                ui.painter().add(shape);
+            }
+            if r.on_hover_text(tip).clicked() {
                 self.toggle();
             }
             let end = self.info.duration_secs;
@@ -456,8 +474,14 @@ fn eq_ui(ui: &mut egui::Ui, eq: &mut Equalizer, slider_h: f32, target: OutputFor
         for (g, hz) in eq.gains_db.iter_mut().zip(EQ_BANDS_HZ) {
             column(ui, g, &band_label(hz), &format!("{hz} Hz"));
         }
-        ui.add_space(8.0);
-        ui.separator();
+        // A fixed-height line: `separator` would stretch the card to the bottom of the window.
+        let (line, _) = ui.allocate_exact_size(egui::vec2(13.0, slider_h), egui::Sense::hover());
+        let border = pal(ui.visuals().dark_mode).border_strong;
+        ui.painter().vline(
+            line.center().x,
+            line.y_range(),
+            egui::Stroke::new(1.0, border),
+        );
         column(ui, &mut eq.volume_db, "Vol", "Volume");
     });
     let hint = match target {
