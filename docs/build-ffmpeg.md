@@ -73,6 +73,9 @@ sudo apt install clang libclang-dev pkg-config \
 cargo build -p morph-core --features video
 ```
 
+The app's `video` feature also plays sound in the preview player (cpal), which needs the ALSA
+headers: `sudo apt install libasound2-dev`.
+
 Debian/Ubuntu's FFmpeg is configured `--enable-gpl` (because of x264/x265), which this project must
 not ship. For development that is fine; for releases build your own LGPL FFmpeg:
 

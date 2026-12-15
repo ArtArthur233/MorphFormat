@@ -11,6 +11,7 @@ name = "morph-format"
 path = "src/main.rs"
 
 [dependencies]
+cpal = { version = "0.18.2", optional = true }
 eframe = "0.37.0"
 egui = "0.37.0"
 morph-core = { version = "0.3.0", path = "../morph-core" }
@@ -24,4 +25,5 @@ winresource = "0.1"
 [features]
 default = []
 heic = ["morph-core/heic"]
-video = ["morph-core/video"]
+# Video and audio, with the preview player (audio output through cpal).
+video = ["morph-core/video", "dep:cpal"]
