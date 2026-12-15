@@ -7,7 +7,7 @@
     {
       "name": "ffmpeg",
       "default-features": false,
-      "features": ["avcodec", "avformat", "avfilter", "swscale", "swresample", "vpx", "aom", "dav1d", "opus"]
+      "features": ["avcodec", "avformat", "avfilter", "swscale", "swresample", "vpx", "aom", "dav1d", "opus", "mp3lame"]
     },
     {
       "name": "libheif",
