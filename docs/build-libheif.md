@@ -32,7 +32,10 @@ cargo test -p morph-core --features heic
 
 The repo's `vcpkg.json` (manifest mode, `vcpkg install` at the repo root) declares the same
 `libheif` with `default-features: false` + `libde265`, but also builds FFmpeg; the classic command
-above is quicker when you only need HEIC. To ship the app, copy `heif.dll` and `libde265.dll` next
+above is quicker when you only need HEIC. On a machine with about 16 GB of RAM, see the
+`VCPKG_MAX_CONCURRENCY` / release-only triplet tip in [build-ffmpeg.md](build-ffmpeg.md); it works
+for both. With the manifest, `libheif-sys` needs `VCPKG_ROOT` to point at a vcpkg root whose
+`installed\x64-windows` holds libheif (see the `morph-deps\vcpkg-root` layout in [packaging.md](packaging.md)). To ship the app, copy `heif.dll` and `libde265.dll` next
 to the executable together with the LGPL notices.
 
 ## macOS
