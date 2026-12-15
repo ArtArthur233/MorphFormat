@@ -1,6 +1,6 @@
 //! Queue and settings state, free of any drawing code.
 
-use morph_core::video::h264_available;
+use morph_core::video::{audio_available, h264_available};
 use morph_core::{
     detect_input, supported_outputs, AudioFormat, ConvertOptions, ImageFormat, InputKind, Metadata,
     OutputFormat, Resize, VideoFormat,
@@ -185,14 +185,17 @@ pub fn choices(kind: InputKind) -> Vec<OutputFormat> {
         supported_outputs(kind),
         cfg!(feature = "video"),
         h264_available(),
+        audio_available(AudioFormat::Mp3),
     )
 }
 
-/// Pure part of [`choices`]: no video build -> no video or audio formats; no H.264 encoder -> no MP4.
-fn filter_outputs(all: Vec<OutputFormat>, video: bool, h264: bool) -> Vec<OutputFormat> {
+/// Pure part of [`choices`]: no video build -> no video or audio formats; no H.264 encoder -> no
+/// MP4; no MP3 encoder -> no MP3.
+fn filter_outputs(all: Vec<OutputFormat>, video: bool, h264: bool, mp3: bool) -> Vec<OutputFormat> {
     all.into_iter()
         .filter(|f| match f {
             OutputFormat::Video(VideoFormat::Mp4H264) => video && h264,
+            OutputFormat::Audio(AudioFormat::Mp3) => video && mp3,
             OutputFormat::Video(_) | OutputFormat::Audio(_) => video,
             OutputFormat::Image(_) => true,
         })
@@ -221,8 +224,25 @@ pub fn format_label(f: OutputFormat) -> &'static str {
         OutputFormat::Video(VideoFormat::WebmVp9) => "WebM (VP9)",
         OutputFormat::Video(VideoFormat::WebmAv1) => "WebM (AV1)",
         OutputFormat::Video(VideoFormat::MkvRemux) => "MKV (no re-encoding)",
-        OutputFormat::Audio(AudioFormat::M4aAac) => "M4A — audio only (AAC)",
-        OutputFormat::Audio(AudioFormat::Opus) => "Opus — audio only",
+        OutputFormat::Audio(AudioFormat::M4aAac) => "M4A (AAC)",
+        OutputFormat::Audio(AudioFormat::Opus) => "Opus",
+        OutputFormat::Audio(AudioFormat::Mp3) => "MP3",
+        OutputFormat::Audio(AudioFormat::Wav) => "WAV",
+        OutputFormat::Audio(AudioFormat::Flac) => "FLAC",
+    }
+}
+
+/// Label of `f` in the format list of `kind`: audio targets say "audio only" in the video list.
+pub fn choice_label(kind: InputKind, f: OutputFormat) -> &'static str {
+    match (kind, f) {
+        (InputKind::Video, OutputFormat::Audio(a)) => match a {
+            AudioFormat::M4aAac => "M4A — audio only (AAC)",
+            AudioFormat::Opus => "Opus — audio only",
+            AudioFormat::Mp3 => "MP3 — audio only",
+            AudioFormat::Wav => "WAV — audio only (uncompressed)",
+            AudioFormat::Flac => "FLAC — audio only (lossless)",
+        },
+        _ => format_label(f),
     }
 }
 
@@ -365,16 +385,20 @@ mod tests {
     fn unavailable_video_outputs_are_hidden() {
         let all = supported_outputs(InputKind::Video);
         let mp4 = OutputFormat::Video(VideoFormat::Mp4H264);
-        assert!(filter_outputs(all.clone(), false, true).is_empty());
-        let no_h264 = filter_outputs(all.clone(), true, false);
+        assert!(filter_outputs(all.clone(), false, true, true).is_empty());
+        let no_h264 = filter_outputs(all.clone(), true, false, true);
         assert!(!no_h264.contains(&mp4) && no_h264.len() == all.len() - 1);
-        assert_eq!(filter_outputs(all.clone(), true, true), all);
+        assert_eq!(filter_outputs(all.clone(), true, true, true), all);
         // Videos can be turned into audio; audio stays audio.
         let opus = OutputFormat::Audio(AudioFormat::Opus);
         assert!(no_h264.contains(&opus));
         let audio = supported_outputs(InputKind::Audio);
-        assert!(filter_outputs(audio.clone(), false, false).is_empty());
-        assert_eq!(filter_outputs(audio.clone(), true, false), audio);
+        assert!(filter_outputs(audio.clone(), false, false, true).is_empty());
+        assert_eq!(filter_outputs(audio.clone(), true, false, true), audio);
+        let mp3 = OutputFormat::Audio(AudioFormat::Mp3);
+        let no_mp3 = filter_outputs(audio.clone(), true, true, false);
+        assert!(!no_mp3.contains(&mp3) && no_mp3.len() == audio.len() - 1);
+        assert!(!filter_outputs(all.clone(), true, true, false).contains(&mp3));
         assert!(audio.iter().all(|f| matches!(f, OutputFormat::Audio(_))));
     }
 
@@ -391,7 +415,18 @@ mod tests {
         assert_eq!(kind_label(InputKind::Audio), "Audio");
         let m4a = OutputFormat::Audio(AudioFormat::M4aAac);
         assert!(ignores_quality(m4a) && ignores_resolution(m4a));
-        assert_eq!(format_label(m4a), "M4A — audio only (AAC)");
+        assert_eq!(
+            choice_label(InputKind::Video, m4a),
+            "M4A — audio only (AAC)"
+        );
+        assert_eq!(choice_label(InputKind::Audio, m4a), "M4A (AAC)");
+        let flac = OutputFormat::Audio(AudioFormat::Flac);
+        assert_eq!(
+            choice_label(InputKind::Video, flac),
+            "FLAC — audio only (lossless)"
+        );
+        assert_eq!(choice_label(InputKind::Audio, flac), "FLAC");
+        assert!(ignores_quality(flac) && ignores_resolution(flac));
         assert!(!ignores_resolution(OutputFormat::Video(
             VideoFormat::WebmVp9
         )));

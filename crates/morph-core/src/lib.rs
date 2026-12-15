@@ -107,7 +107,8 @@ pub fn supported_outputs(kind: InputKind) -> Vec<OutputFormat> {
 }
 
 fn audio_outputs() -> impl Iterator<Item = OutputFormat> {
-    [AudioFormat::M4aAac, AudioFormat::Opus]
+    use AudioFormat::*;
+    [M4aAac, Opus, Mp3, Wav, Flac]
         .into_iter()
         .map(OutputFormat::Audio)
 }
@@ -205,7 +206,8 @@ mod tests {
         assert!(vid.contains(&OutputFormat::Video(VideoFormat::WebmVp9)));
         assert!(vid.contains(&OutputFormat::Audio(AudioFormat::Opus)));
         assert!(!vid.iter().any(|f| matches!(f, OutputFormat::Image(_))));
-        let audio = [AudioFormat::M4aAac, AudioFormat::Opus].map(OutputFormat::Audio);
+        use AudioFormat::*;
+        let audio = [M4aAac, Opus, Mp3, Wav, Flac].map(OutputFormat::Audio);
         assert_eq!(supported_outputs(InputKind::Audio), audio);
     }
 }

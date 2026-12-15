@@ -54,6 +54,9 @@ impl VideoFormat {
 pub enum AudioFormat {
     M4aAac,
     Opus,
+    Mp3,
+    Wav,
+    Flac,
 }
 
 impl AudioFormat {
@@ -62,6 +65,9 @@ impl AudioFormat {
         match self {
             Self::M4aAac => "m4a",
             Self::Opus => "opus",
+            Self::Mp3 => "mp3",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
         }
     }
 }

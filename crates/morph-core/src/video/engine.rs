@@ -1,5 +1,5 @@
 //! FFmpeg pipelines: transcode to WebM (VP9 / AV1 + Opus), MP4 (system H.264 + AAC) and GIF; remux to Matroska;
-//! audio only to M4A (AAC) and Opus.
+//! audio only to M4A (AAC), Opus, MP3, WAV and FLAC.
 
 use crate::{AudioFormat, Error, Job, Metadata, OutputFormat, Resize, Result, VideoFormat};
 use ffmpeg::{
@@ -366,6 +366,42 @@ fn report_progress(progress: &dyn Fn(f32), total: i64, pts: Option<i64>, tb: Rat
 /// Encoder bitrate ceilings (bit/s) of the audio-only outputs.
 const AAC_MAX: usize = 320_000;
 const OPUS_MAX: usize = 256_000;
+const MP3_MAX: usize = 320_000;
+
+/// Bitrate and sample rate of an audio lane.
+#[derive(Clone, Copy, PartialEq)]
+enum AudioRate {
+    /// Inside a video: fixed bitrate by encoder and channels, 48 kHz.
+    Video,
+    /// Audio only, lossy: the source's bitrate up to this ceiling (bit/s), 48 kHz.
+    UpTo(usize),
+    /// Audio only, lossless: no bitrate, the source's sample rate.
+    Lossless,
+}
+
+type MuxOpts = &'static [(&'static str, &'static str)];
+
+/// Container, encoder, rate and muxer options of an audio-only format.
+fn audio_spec(f: AudioFormat) -> (&'static str, &'static str, AudioRate, MuxOpts) {
+    match f {
+        AudioFormat::M4aAac => (
+            "ipod",
+            "aac",
+            AudioRate::UpTo(AAC_MAX),
+            &[("movflags", "+faststart")],
+        ),
+        AudioFormat::Opus => ("opus", "libopus", AudioRate::UpTo(OPUS_MAX), &[]),
+        AudioFormat::Mp3 => ("mp3", "libmp3lame", AudioRate::UpTo(MP3_MAX), &[]),
+        AudioFormat::Wav => ("wav", "pcm_s16le", AudioRate::Lossless, &[]),
+        AudioFormat::Flac => ("flac", "flac", AudioRate::Lossless, &[]),
+    }
+}
+
+/// True when this FFmpeg build has the encoder of `f` (libmp3lame may be missing).
+pub fn audio_available(f: AudioFormat) -> bool {
+    init();
+    encoder::find_by_name(audio_spec(f).1).is_some()
+}
 
 /// Audio-only bitrate: the source's, capped at `ceiling`; the ceiling when unknown (0) or lossless.
 fn audio_only_bit_rate(source: usize, lossless: bool, ceiling: usize) -> usize {
@@ -376,7 +412,7 @@ fn audio_only_bit_rate(source: usize, lossless: bool, ceiling: usize) -> usize {
     }
 }
 
-/// Audio only: the best audio stream of the input, re-encoded to AAC (.m4a) or Opus (.opus).
+/// Audio only: the best audio stream of the input, re-encoded to one of the audio formats.
 fn run_audio(
     job: &Job,
     fmt: AudioFormat,
@@ -384,10 +420,7 @@ fn run_audio(
     progress: &dyn Fn(f32),
     cancel: &AtomicBool,
 ) -> Run<()> {
-    let (container, encoder, ceiling, mux_opts): (_, _, _, &[(&str, &str)]) = match fmt {
-        AudioFormat::M4aAac => ("ipod", "aac", AAC_MAX, &[("movflags", "+faststart")]),
-        AudioFormat::Opus => ("opus", "libopus", OPUS_MAX, &[]),
-    };
+    let (container, encoder, rate, mux_opts) = audio_spec(fmt);
     let mut ictx = format::input(&job.input)?;
     let aidx = ictx
         .streams()
@@ -395,7 +428,7 @@ fn run_audio(
         .map(|s| s.index())
         .ok_or_else(|| Stop::Msg("this file has no audio track".into()))?;
     let mut octx = format::output_as(tmp, container)?;
-    let mut a = audio_lane(&ictx, &mut octx, aidx, encoder, Some(ceiling))?;
+    let mut a = audio_lane(&ictx, &mut octx, aidx, encoder, rate)?;
     if job.options.metadata == Metadata::Keep {
         // Ogg inputs keep their tags on the stream, the others on the file.
         let mut md = ictx.metadata().to_owned();
@@ -526,7 +559,7 @@ fn transcode(
     let mut v = video_lane(ictx, octx, vidx, spec, opts)?;
     let mut a = aidx
         .zip(spec.audio_encoder)
-        .map(|(i, enc)| audio_lane(ictx, octx, i, enc, None))
+        .map(|(i, enc)| audio_lane(ictx, octx, i, enc, AudioRate::Video))
         .transpose()?;
     let mut mux = Dictionary::new();
     for (k, v) in spec.mux_opts {
@@ -739,13 +772,12 @@ fn attach_vaapi_device(graph: &mut filter::Graph) -> Run<()> {
     Ok(())
 }
 
-/// `ceiling`: audio-only output, the bitrate follows the source up to it; `None`: fixed video rates.
 fn audio_lane(
     ictx: &format::context::Input,
     octx: &mut format::context::Output,
     idx: usize,
     name: &str,
-    ceiling: Option<usize>,
+    rate: AudioRate,
 ) -> Run<ALane> {
     let ist = ictx.stream(idx).ok_or(ffmpeg::Error::StreamNotFound)?;
     let in_tb = ist.time_base();
@@ -757,7 +789,7 @@ fn audio_lane(
     } else {
         ChannelLayout::default(i32::from(dec.channels()))
     };
-    // Mono stays mono, everything else is mixed down to stereo. Native AAC wants planar float.
+    // Mono stays mono, everything else is mixed down to stereo.
     let aac = name == "aac";
     let (layout, lname, mut kbps) = match (in_layout.channels() == 1, aac) {
         (true, false) => (ChannelLayout::MONO, "mono", 64_000),
@@ -765,13 +797,24 @@ fn audio_lane(
         (false, false) => (ChannelLayout::STEREO, "stereo", 96_000),
         (false, true) => (ChannelLayout::STEREO, "stereo", 128_000),
     };
-    if let Some(ceiling) = ceiling {
-        kbps = audio_only_bit_rate(dec.bit_rate(), is_lossless(dec.id()), ceiling);
+    let mut sample_rate = 48_000;
+    match rate {
+        AudioRate::Video => {}
+        AudioRate::UpTo(ceiling) => {
+            kbps = audio_only_bit_rate(dec.bit_rate(), is_lossless(dec.id()), ceiling)
+        }
+        AudioRate::Lossless => {
+            kbps = 0;
+            sample_rate = dec.rate();
+        }
     }
-    let (sfmt, sample) = if aac {
-        ("fltp", format::Sample::F32(format::sample::Type::Planar))
-    } else {
-        ("s16", format::Sample::I16(format::sample::Type::Packed))
+    // Native AAC and LAME want planar float; FLAC keeps 24-bit sources in 32-bit samples.
+    // SAFETY: reads a plain field of the decoder context it owns.
+    let deep = unsafe { (*dec.as_ptr()).bits_per_raw_sample } > 16;
+    let (sfmt, sample) = match name {
+        "aac" | "libmp3lame" => ("fltp", format::Sample::F32(format::sample::Type::Planar)),
+        "flac" if deep => ("s32", format::Sample::I32(format::sample::Type::Packed)),
+        _ => ("s16", format::Sample::I16(format::sample::Type::Packed)),
     };
 
     let mut graph = filter::Graph::new();
@@ -794,7 +837,7 @@ fn audio_lane(
         "",
     )?;
     graph.output("in", 0)?.input("out", 0)?.parse(&format!(
-        "aformat=sample_fmts={sfmt}:sample_rates=48000:channel_layouts={lname}"
+        "aformat=sample_fmts={sfmt}:sample_rates={sample_rate}:channel_layouts={lname}"
     ))?;
     graph.validate()?;
 
@@ -805,21 +848,24 @@ fn audio_lane(
     let mut enc = codec::context::Context::new_with_codec(codec)
         .encoder()
         .audio()?;
-    enc.set_rate(48_000);
+    enc.set_rate(sample_rate as i32);
     enc.set_channel_layout(layout);
     enc.set_format(sample);
     enc.set_bit_rate(kbps);
-    enc.set_time_base(Rational(1, 48_000));
+    enc.set_time_base(Rational(1, sample_rate as i32));
     if global {
         enc.set_flags(codec::Flags::GLOBAL_HEADER);
     }
     let enc = enc.open_as(codec)?;
     ost.set_parameters(&enc);
-    graph
-        .get("out")
-        .ok_or(ffmpeg::Error::FilterNotFound)?
-        .sink()
-        .set_frame_size(enc.frame_size());
+    // PCM has no frame size: it takes frames as they come.
+    if enc.frame_size() > 0 {
+        graph
+            .get("out")
+            .ok_or(ffmpeg::Error::FilterNotFound)?
+            .sink()
+            .set_frame_size(enc.frame_size());
+    }
     Ok(Lane {
         in_idx: idx,
         out_idx: ost.index(),
@@ -940,6 +986,7 @@ mod tests {
         assert_eq!(audio_only_bit_rate(320_000, false, OPUS_MAX), OPUS_MAX);
         assert_eq!(audio_only_bit_rate(0, false, OPUS_MAX), OPUS_MAX);
         assert_eq!(audio_only_bit_rate(96_000, true, AAC_MAX), AAC_MAX);
+        assert_eq!(audio_only_bit_rate(400_000, false, MP3_MAX), MP3_MAX);
         assert!(is_lossless(codec::Id::FLAC) && is_lossless(codec::Id::PCM_S16LE));
         assert!(!is_lossless(codec::Id::MP3) && !is_lossless(codec::Id::AAC));
     }

@@ -38,11 +38,11 @@ fn flush(
 
 /// Writes a 1 s 320x240 15 fps clip with a stereo sine track, in the container deduced from `path`.
 fn make_clip(path: &Path, vcodec: &str, acodec: &str, tags: bool) {
-    make_media(path, Some(vcodec), Some(acodec), tags);
+    make_media(path, Some(vcodec), Some((acodec, 48_000)), tags);
 }
 
-/// Like [`make_clip`], with the video or the audio track left out when `None`.
-fn make_media(path: &Path, vcodec: Option<&str>, acodec: Option<&str>, tags: bool) {
+/// Like [`make_clip`], with the video or the audio track (codec, sample rate) left out when `None`.
+fn make_media(path: &Path, vcodec: Option<&str>, audio: Option<(&str, i32)>, tags: bool) {
     let mut octx = format::output(path).unwrap();
     let global = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
     let mut video = vcodec.map(|vcodec| {
@@ -75,15 +75,15 @@ fn make_media(path: &Path, vcodec: Option<&str>, acodec: Option<&str>, tags: boo
         (vg, vtb, venc, vost.index())
     });
 
-    let mut audio = acodec.map(|acodec| {
-    let (afmt, sfmt) = if acodec == "aac" {
+    let mut audio = audio.map(|(acodec, rate)| {
+    let (afmt, sfmt) = if acodec == "aac" || acodec == "libmp3lame" {
         ("fltp", format::Sample::F32(format::sample::Type::Planar))
     } else {
         ("s16", format::Sample::I16(format::sample::Type::Packed))
     };
     let mut ag = graph(
         "abuffersink",
-        &format!("sine=frequency=440:sample_rate=48000:duration=1,aformat=sample_fmts={afmt}:channel_layouts=stereo"),
+        &format!("sine=frequency=440:sample_rate={rate}:duration=1,aformat=sample_fmts={afmt}:channel_layouts=stereo"),
     );
     let ac = encoder::find_by_name(acodec).unwrap_or_else(|| panic!("{acodec} missing"));
     let mut aost = octx.add_stream(ac).unwrap();
@@ -91,11 +91,11 @@ fn make_media(path: &Path, vcodec: Option<&str>, acodec: Option<&str>, tags: boo
         .encoder()
         .audio()
         .unwrap();
-    aenc.set_rate(48_000);
+    aenc.set_rate(rate);
     aenc.set_channel_layout(ffmpeg::ChannelLayout::STEREO);
     aenc.set_format(sfmt);
     aenc.set_bit_rate(96_000);
-    aenc.set_time_base(Rational(1, 48_000));
+    aenc.set_time_base(Rational(1, rate));
     if global {
         aenc.set_flags(codec::Flags::GLOBAL_HEADER);
     }
@@ -107,7 +107,7 @@ fn make_media(path: &Path, vcodec: Option<&str>, acodec: Option<&str>, tags: boo
             .sink()
             .set_frame_size(aenc.frame_size());
     }
-    (ag, aenc, aost.index())
+    (ag, aenc, aost.index(), rate)
     });
 
     if tags {
@@ -129,14 +129,14 @@ fn make_media(path: &Path, vcodec: Option<&str>, acodec: Option<&str>, tags: boo
         flush(venc, &mut octx, *vidx, *vtb);
     }
 
-    if let Some((ag, aenc, aidx)) = audio.as_mut() {
+    if let Some((ag, aenc, aidx, rate)) = audio.as_mut() {
         let mut af = frame::Audio::empty();
         while ag.get("out").unwrap().sink().frame(&mut af).is_ok() {
             aenc.send_frame(&af).unwrap();
-            flush(aenc, &mut octx, *aidx, Rational(1, 48_000));
+            flush(aenc, &mut octx, *aidx, Rational(1, *rate));
         }
         aenc.send_eof().unwrap();
-        flush(aenc, &mut octx, *aidx, Rational(1, 48_000));
+        flush(aenc, &mut octx, *aidx, Rational(1, *rate));
     }
     octx.write_trailer().unwrap();
 }
@@ -458,6 +458,7 @@ struct AudioInfo {
     container: String,
     has_video: bool,
     audio: codec::Id,
+    sample_rate: i32,
     /// File and audio stream tags together (Ogg keeps them on the stream).
     meta: Vec<(String, String)>,
 }
@@ -472,6 +473,7 @@ fn probe_audio(p: &Path) -> AudioInfo {
         container: ictx.format().name().to_string(),
         has_video: ictx.streams().best(media::Type::Video).is_some(),
         audio: a.parameters().id(),
+        sample_rate: unsafe { (*a.parameters().as_ptr()).sample_rate },
         meta: ictx
             .metadata()
             .iter()
@@ -481,10 +483,21 @@ fn probe_audio(p: &Path) -> AudioInfo {
     }
 }
 
-const AUDIO_OUTPUTS: [(AudioFormat, codec::Id, &str); 2] = [
+const AUDIO_OUTPUTS: [(AudioFormat, codec::Id, &str); 5] = [
     (AudioFormat::M4aAac, codec::Id::AAC, "mp4"),
     (AudioFormat::Opus, codec::Id::OPUS, "ogg"),
+    (AudioFormat::Mp3, codec::Id::MP3, "mp3"),
+    (AudioFormat::Wav, codec::Id::PCM_S16LE, "wav"),
+    (AudioFormat::Flac, codec::Id::FLAC, "flac"),
 ];
+
+/// Lossless outputs keep the source sample rate; the others are resampled to 48 kHz.
+fn expected_rate(f: AudioFormat, source: i32) -> i32 {
+    match f {
+        AudioFormat::Wav | AudioFormat::Flac => source,
+        _ => 48_000,
+    }
+}
 
 fn no_leftovers(dir: &Path) {
     let parts: Vec<_> = std::fs::read_dir(dir)
@@ -515,22 +528,24 @@ fn video_converts_to_audio_only() {
 }
 
 #[test]
-fn audio_files_convert_to_m4a_and_opus() {
+fn audio_files_convert_to_every_audio_format() {
     ffmpeg::init().unwrap();
     let dir = tempfile::tempdir().unwrap();
     for (name, acodec) in [
         ("in.wav", "pcm_s16le"),
         ("in.flac", "flac"),
         ("in.m4a", "aac"),
+        ("in.mp3", "libmp3lame"),
     ] {
         let input = dir.path().join(name);
-        make_media(&input, None, Some(acodec), false);
+        make_media(&input, None, Some((acodec, 44_100)), false);
         assert_eq!(detect_input(&input).unwrap(), InputKind::Audio, "{name}");
         for (f, id, container) in AUDIO_OUTPUTS {
             let out = dir.path().join(format!("{name}.{}", f.extension()));
             run(&audio_job(&input, &out, f, ConvertOptions::default())).unwrap();
             let i = probe_audio(&out);
             assert_eq!(i.audio, id, "{name} {f:?}");
+            assert_eq!(i.sample_rate, expected_rate(f, 44_100), "{name} {f:?}");
             assert!(i.container.contains(container), "{}", i.container);
         }
     }

@@ -4,11 +4,11 @@
 
 mod queue;
 
-use morph_core::video::h264_available;
-use morph_core::{ImageFormat, InputKind, Metadata};
+use morph_core::video::{audio_available, h264_available};
+use morph_core::{AudioFormat, ImageFormat, InputKind, Metadata};
 use queue::{
-    choices, format_label, ignores_quality, ignores_resolution, kind_label, run_summary, Queue,
-    Settings, Status,
+    choice_label, choices, format_label, ignores_quality, ignores_resolution, kind_label,
+    run_summary, Queue, Settings, Status,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,9 +185,10 @@ impl App {
                         section(ui, label, !shown.is_empty());
                         help(
                             ui,
-                            "Audio files are re-encoded to M4A (AAC) or Opus.\n\
-                             The bitrate follows the source file, up to 320 kbit/s for AAC \
-                             and 256 kbit/s for Opus, so quality is kept.\n\
+                            "M4A (AAC), Opus and MP3 are compressed: the bitrate follows \
+                             the source file, up to 320 kbit/s (256 kbit/s for Opus).\n\
+                             WAV is uncompressed and FLAC is lossless: no quality is lost, \
+                             but the files are larger.\n\
                              To keep only the sound of a video, pick an audio format \
                              in the video list.",
                         );
@@ -202,15 +203,23 @@ impl App {
                     }
                 }
                 egui::ComboBox::from_id_salt(label)
-                    .selected_text(format_label(*sel))
+                    .selected_text(choice_label(kind, *sel))
                     .show_ui(ui, |ui| {
                         for f in opts {
-                            ui.selectable_value(sel, f, format_label(f));
+                            ui.selectable_value(sel, f, choice_label(kind, f));
                         }
                     });
-                if kind == InputKind::Video && cfg!(feature = "video") && !h264_available() {
+                let video_build = cfg!(feature = "video");
+                if kind == InputKind::Video && video_build && !h264_available() {
                     ui.label(
                         egui::RichText::new("MP4 unavailable: no H.264 encoder on this system")
+                            .small()
+                            .weak(),
+                    );
+                }
+                if kind != image && video_build && !audio_available(AudioFormat::Mp3) {
+                    ui.label(
+                        egui::RichText::new("MP3 unavailable: no MP3 encoder in this build")
                             .small()
                             .weak(),
                     );

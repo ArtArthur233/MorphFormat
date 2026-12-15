@@ -58,7 +58,7 @@ foreach ($d in $FfmpegDir, $HeifDir) {
 $lic = Join-Path $app 'licences'
 Copy-Item LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.md -Destination $lic
 Copy-Item (Join-Path $PSScriptRoot 'licences\*') -Destination $lic
-foreach ($p in @(@($FfmpegDir, 'ffmpeg'), @($FfmpegDir, 'libvpx'), @($FfmpegDir, 'aom'), @($FfmpegDir, 'dav1d'), @($FfmpegDir, 'opus'), @($HeifDir, 'libheif'), @($HeifDir, 'libde265'))) {
+foreach ($p in @(@($FfmpegDir, 'ffmpeg'), @($FfmpegDir, 'libvpx'), @($FfmpegDir, 'aom'), @($FfmpegDir, 'dav1d'), @($FfmpegDir, 'opus'), @($FfmpegDir, 'mp3lame'), @($HeifDir, 'libheif'), @($HeifDir, 'libde265'))) {
     $f = Join-Path $p[0] "share\$($p[1])\copyright"
     if (Test-Path $f) { Copy-Item $f (Join-Path $lic "$($p[1])-copyright.txt") }
 }

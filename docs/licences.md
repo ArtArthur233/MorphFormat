@@ -20,13 +20,13 @@ justified in `deny.toml`:
 - WTFPL, for the `ffmpeg-next` bindings;
 - OFL-1.1 and Ubuntu-font-1.0, for the fonts bundled with egui.
 
-## FFmpeg (LGPL): `video` feature
+## FFmpeg (LGPL): `video` feature (videos and audio)
 
 FFmpeg is **not** compiled into the executable: it is linked dynamically. The LGPL obligations are met
 as follows:
 
 - **LGPL build only:** no `--enable-gpl`, no `--enable-nonfree`, no x264 or x265. `vcpkg.json` enables
-  only vpx, aom, dav1d and opus.
+  only vpx, aom, dav1d, opus and mp3lame.
 - **Replaceable library:** FFmpeg ships as `.dll` (Windows), `.so` (Linux) or `.dylib` (macOS) files next
   to the application. Users can replace them with their own compatible build.
 - **Licence text:** the LGPL v2.1+ ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html))
@@ -35,6 +35,13 @@ as follows:
   on https://git.ffmpeg.org/ffmpeg.git) and its configure options (`ffmpeg -buildconf`). Both are in
   `scripts/licences/SOURCES.md`, which is copied into the installer; update it with each release.
 - No FFmpeg logo or name in the application's name or icon.
+
+## LAME (LGPL): MP3 output
+
+FFmpeg encodes MP3 with LAME (`libmp3lame`, LGPL v2 or later, https://lame.sourceforge.io/). It ships
+as its own dynamic library next to the FFmpeg ones, under the same rules: replaceable, licence text
+shipped (`LGPL-2.1.txt`; "or later" makes v2.1 apply), and a link to the source of the version shipped in
+`scripts/licences/SOURCES.md`. The app hides MP3 when the FFmpeg build has no `libmp3lame`.
 
 ## libheif (LGPL): `heic` feature
 
@@ -58,6 +65,8 @@ codecs:
 - Media Foundation on Windows;
 - VideoToolbox on macOS;
 - VAAPI or V4L2 on Linux.
+
+MP3 patents have expired (2017), so the MP3 encoder carries no such risk.
 
 Free formats (AV1, VP9, WebM, WebP, PNG, JPEG) are the default. HEIC decoding (libde265) carries the same
 risk: have a lawyer review it if the project grows.
