@@ -2,8 +2,8 @@
 
 use morph_core::video::{audio_available, h264_available};
 use morph_core::{
-    detect_input, supported_outputs, AudioFormat, ConvertOptions, ImageFormat, InputKind, Metadata,
-    OutputFormat, Resize, VideoFormat,
+    detect_input, supported_outputs, AudioFormat, ConvertOptions, Equalizer, ImageFormat,
+    InputKind, Job, Metadata, OutputFormat, Resize, VideoFormat,
 };
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -24,6 +24,8 @@ pub struct Item {
     pub path: PathBuf,
     pub kind: InputKind,
     pub status: Status,
+    /// This file's own equalizer, used by the preview and the conversion (flat by default).
+    pub eq: Equalizer,
 }
 
 /// User-chosen conversion settings.
@@ -76,6 +78,23 @@ impl Settings {
         }
     }
 
+    /// Conversion job of `item`, with its own equalizer. The output name is picked now, so
+    /// call it right before converting: two outputs never collide.
+    pub fn job(&self, item: &Item) -> Job {
+        let format = self.target(item.kind);
+        let output = morph_core::output_path(&item.path, format, &self.out_dir_for(&item.path));
+        let options = ConvertOptions {
+            equalizer: item.eq,
+            ..self.options()
+        };
+        Job {
+            input: item.path.clone(),
+            output,
+            format,
+            options,
+        }
+    }
+
     /// Folder the output of `input` goes to.
     pub fn out_dir_for(&self, input: &Path) -> PathBuf {
         self.out_dir
@@ -119,6 +138,7 @@ impl Queue {
                             path,
                             kind,
                             status: Status::Pending,
+                            eq: Equalizer::default(),
                         });
                         self.next_id += 1;
                         report.added += 1;
@@ -327,6 +347,7 @@ mod tests {
                 path: format!("{n}.png").into(),
                 kind: InputKind::Image(ImageFormat::Png),
                 status: Status::Pending,
+                eq: Equalizer::default(),
             });
         }
         q.set_status(0, Status::Done("o/0.jpg".into()));
@@ -357,6 +378,32 @@ mod tests {
             s.target(InputKind::Audio),
             OutputFormat::Audio(AudioFormat::M4aAac)
         );
+    }
+
+    #[test]
+    fn job_carries_the_item_equalizer() {
+        let mut s = Settings::default();
+        s.quality = 70;
+        let bass = Equalizer::presets()[1].1;
+        let item = Item {
+            id: 0,
+            path: std::env::temp_dir().join("morph-app-eq-test.mp3"),
+            kind: InputKind::Audio,
+            status: Status::Pending,
+            eq: bass,
+        };
+        let job = s.job(&item);
+        assert!(!bass.is_flat());
+        assert_eq!(job.options.equalizer, bass);
+        assert_eq!(job.options.quality, 70);
+        assert_eq!(job.input, item.path);
+        assert_eq!(job.format, s.audio_format);
+        // Another file keeps its own (flat) equalizer.
+        let flat = Item {
+            eq: Equalizer::default(),
+            ..item
+        };
+        assert!(s.job(&flat).options.equalizer.is_flat());
     }
 
     #[test]

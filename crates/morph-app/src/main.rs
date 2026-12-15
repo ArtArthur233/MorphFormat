@@ -2,13 +2,15 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "video")]
+mod player;
 mod queue;
 
 use morph_core::video::{audio_available, h264_available};
 use morph_core::{AudioFormat, ImageFormat, InputKind, Metadata, OutputFormat};
 use queue::{
-    choices, format_label, ignores_quality, ignores_resolution, kind_label, run_summary, Queue,
-    Settings, Status,
+    choices, format_label, ignores_quality, ignores_resolution, kind_label, run_summary, Item,
+    Queue, Settings, Status,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +62,12 @@ struct App {
     settings: Settings,
     run: Option<Run>,
     notice: String,
+    /// Preview of the video or audio file clicked in the list.
+    #[cfg(feature = "video")]
+    player: Option<player::Player>,
+    /// The preview shows only its title and play bar.
+    #[cfg(feature = "video")]
+    player_folded: bool,
 }
 
 impl App {
@@ -87,13 +95,17 @@ impl App {
         if ids.is_empty() {
             return;
         }
-        let jobs: Vec<(u64, PathBuf, InputKind)> = self
+        let jobs: Vec<Item> = self
             .queue
             .items
             .iter()
             .filter(|i| ids.contains(&i.id))
-            .map(|i| (i.id, i.path.clone(), i.kind))
+            .cloned()
             .collect();
+        #[cfg(feature = "video")]
+        if self.player.as_ref().is_some_and(|p| ids.contains(&p.id)) {
+            self.player = None; // its file is about to be converted
+        }
         for &id in &ids {
             self.queue.set_status(id, Status::Pending);
         }
@@ -101,20 +113,14 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let (settings, ctx, flag) = (self.settings.clone(), ctx.clone(), cancel.clone());
         std::thread::spawn(move || {
-            let options = settings.options();
-            for (id, input, kind) in jobs {
+            for item in jobs {
                 if flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let format = settings.target(kind);
-                // Computed right before converting so two outputs never collide.
-                let output = morph_core::output_path(&input, format, &settings.out_dir_for(&input));
-                let job = morph_core::Job {
-                    input,
-                    output: output.clone(),
-                    format,
-                    options: options.clone(),
-                };
+                let id = item.id;
+                // Built right before converting so two outputs never collide.
+                let job = settings.job(&item);
+                let output = job.output.clone();
                 let (ptx, pctx) = (tx.clone(), ctx.clone());
                 let progress = move |p: f32| {
                     let _ = ptx.send(Event::Progress(id, p));
@@ -503,77 +509,164 @@ impl App {
             });
         });
         ui.add_space(6.0);
+        #[cfg(feature = "video")]
+        {
+            self.player_ui(ui);
+            ui.add_space(6.0);
+        }
 
         let settings = &self.settings;
         let mut remove = None;
+        let mut clicked = None;
         let p = pal(ui.visuals().dark_mode);
+        let selected = self.preview_id();
+        let in_run = |id: u64| self.run.as_ref().is_some_and(|r| r.ids.contains(&id));
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             for item in &self.queue.items {
-                egui::Frame::new()
-                    .fill(p.card)
-                    .stroke(egui::Stroke::new(1.0, p.border))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::symmetric(10, 0))
-                    .show(ui, |ui| {
-                        let size = egui::vec2(ui.available_width(), ROW_H);
-                        ui.allocate_ui_with_layout(size, rtl, |ui| {
-                            let rm = egui::Button::new(egui::RichText::new("✕").weak())
-                                .frame(false)
-                                .min_size(egui::vec2(28.0, 28.0));
-                            if ui
-                                .add_enabled(!running, rm)
-                                .on_hover_text("Remove from the list")
-                                .on_disabled_hover_text("Remove from the list")
-                                .clicked()
-                            {
-                                remove = Some(item.id);
-                            }
-                            ui.allocate_ui_with_layout(egui::vec2(150.0, ROW_H), rtl, |ui| {
-                                status_ui(ui, &item.status, p.success, p.error)
-                            });
-                            ui.with_layout(ltr, |ui| {
-                                kind_badge(ui, item.kind, 32.0);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.add_space(8.0); // centres the two lines in the row
-                                    let name =
-                                        item.path.file_name().unwrap_or_default().to_string_lossy();
-                                    ui.add(egui::Label::new(name).truncate());
-                                    let sub = match &item.status {
-                                        Status::Done(out) => egui::RichText::new(format!(
-                                            "Saved as {}",
-                                            out.file_name().unwrap_or_default().to_string_lossy()
-                                        ))
-                                        .weak(),
-                                        Status::Failed(msg) => {
-                                            egui::RichText::new(msg).color(p.error)
+                // Video and audio rows open the preview (not while being converted).
+                let previewable = cfg!(feature = "video")
+                    && matches!(item.kind, InputKind::Video | InputKind::Audio)
+                    && !in_run(item.id);
+                let sense = if previewable {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let row = ui.scope_builder(egui::UiBuilder::new().sense(sense), |ui| {
+                    let hovered = previewable && ui.response().hovered();
+                    let stroke = if selected == Some(item.id) {
+                        egui::Stroke::new(2.0, ACCENT)
+                    } else if hovered {
+                        egui::Stroke::new(1.0, p.border_strong)
+                    } else {
+                        egui::Stroke::new(1.0, p.border)
+                    };
+                    egui::Frame::new()
+                        .fill(p.card)
+                        .stroke(stroke)
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(10, 0))
+                        .show(ui, |ui| {
+                            let size = egui::vec2(ui.available_width(), ROW_H);
+                            ui.allocate_ui_with_layout(size, rtl, |ui| {
+                                let rm = egui::Button::new(egui::RichText::new("✕").weak())
+                                    .frame(false)
+                                    .min_size(egui::vec2(28.0, 28.0));
+                                if ui
+                                    .add_enabled(!running, rm)
+                                    .on_hover_text("Remove from the list")
+                                    .on_disabled_hover_text("Remove from the list")
+                                    .clicked()
+                                {
+                                    remove = Some(item.id);
+                                }
+                                ui.allocate_ui_with_layout(egui::vec2(150.0, ROW_H), rtl, |ui| {
+                                    status_ui(ui, &item.status, p.success, p.error)
+                                });
+                                if !item.eq.is_flat() {
+                                    eq_badge(ui, p.link);
+                                }
+                                ui.with_layout(ltr, |ui| {
+                                    kind_badge(ui, item.kind, 32.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.add_space(8.0); // centres the two lines in the row
+                                        let name = item
+                                            .path
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy();
+                                        ui.add(egui::Label::new(name).truncate());
+                                        let sub = match &item.status {
+                                            Status::Done(out) => egui::RichText::new(format!(
+                                                "Saved as {}",
+                                                out.file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                            ))
+                                            .weak(),
+                                            Status::Failed(msg) => {
+                                                egui::RichText::new(msg).color(p.error)
+                                            }
+                                            _ => egui::RichText::new(format!(
+                                                "{} → {}",
+                                                kind_label(item.kind),
+                                                format_label(settings.target(item.kind))
+                                            ))
+                                            .weak(),
+                                        };
+                                        let r = ui.add(egui::Label::new(sub.small()).truncate());
+                                        match &item.status {
+                                            Status::Done(out) => {
+                                                r.on_hover_text(out.display().to_string());
+                                            }
+                                            Status::Failed(msg) => {
+                                                r.on_hover_text(msg);
+                                            }
+                                            _ => {}
                                         }
-                                        _ => egui::RichText::new(format!(
-                                            "{} → {}",
-                                            kind_label(item.kind),
-                                            format_label(settings.target(item.kind))
-                                        ))
-                                        .weak(),
-                                    };
-                                    let r = ui.add(egui::Label::new(sub.small()).truncate());
-                                    match &item.status {
-                                        Status::Done(out) => {
-                                            r.on_hover_text(out.display().to_string());
-                                        }
-                                        Status::Failed(msg) => {
-                                            r.on_hover_text(msg);
-                                        }
-                                        _ => {}
-                                    }
+                                    });
                                 });
                             });
                         });
-                    });
+                });
+                let tip = "Preview and equalizer";
+                if previewable && row.response.on_hover_text(tip).clicked() {
+                    clicked = Some(item.id);
+                }
             }
         });
         if let Some(id) = remove {
             self.queue.remove(id);
+        }
+        #[cfg(feature = "video")]
+        if let Some(id) = clicked.filter(|&id| selected != Some(id)) {
+            self.open_player(id, ui.ctx());
+        }
+        #[cfg(not(feature = "video"))]
+        let _ = clicked;
+    }
+
+    /// Queue id of the file shown in the preview panel.
+    #[cfg(feature = "video")]
+    fn preview_id(&self) -> Option<u64> {
+        self.player.as_ref().map(|p| p.id)
+    }
+
+    #[cfg(not(feature = "video"))]
+    fn preview_id(&self) -> Option<u64> {
+        None
+    }
+
+    #[cfg(feature = "video")]
+    fn open_player(&mut self, id: u64, ctx: &egui::Context) {
+        self.player = None; // stops the previous file first
+        let Some(item) = self.queue.items.iter().find(|i| i.id == id) else {
+            return;
+        };
+        match player::Player::open(ctx, id, &item.path, item.eq) {
+            Ok(p) => self.player = Some(p),
+            Err(e) => {
+                let name = item.path.file_name().unwrap_or_default().to_string_lossy();
+                self.notice = format!("Can't preview {name}: {e}");
+            }
+        }
+    }
+
+    /// The preview panel above the list, closed when its file leaves the list.
+    #[cfg(feature = "video")]
+    fn player_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        let Some(item) = self.queue.items.iter_mut().find(|i| i.id == player.id) else {
+            self.player = None;
+            return;
+        };
+        let target = self.settings.target(item.kind);
+        if player.ui(ui, item, target, &mut self.player_folded) {
+            self.player = None;
         }
     }
 
@@ -738,6 +831,18 @@ fn kind_badge(ui: &mut egui::Ui, kind: InputKind, size: f32) {
         tint,
     );
     r.on_hover_text(name);
+}
+
+/// Small "EQ" chip on rows whose file has its own equalizer.
+fn eq_badge(ui: &mut egui::Ui, color: egui::Color32) {
+    let text = egui::RichText::new("EQ").small().strong().color(color);
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.16))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| ui.label(text))
+        .response
+        .on_hover_text("This file has its own equalizer");
 }
 
 /// Status cell: symbol + word, so colour is never the only cue.
