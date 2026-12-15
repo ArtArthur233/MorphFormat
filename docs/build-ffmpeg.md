@@ -53,19 +53,16 @@ C:\vcpkg\vcpkg.exe install --triplet x64-windows --overlay-triplets=C:\vcpkg-tri
 
 If a build is killed, delete `C:\vcpkg\buildtrees\<port>` before retrying.
 
-**Pin FFmpeg to 9.0.x.** `ffmpeg-sys-next` 9.0.x does not build against FFmpeg 9.1, which a fresh vcpkg
-clone installs (bindgen fails on `libavutil/hwcontext_cuda.h`: `unknown type name 'CUarray'`). Release
-builds use the vcpkg port **9.0.2#4**. Extract it from vcpkg's history and pass it as an overlay port
-(`vcpkg.json` stays unchanged):
+**FFmpeg is pinned to 9.0.2.** `ffmpeg-sys-next` 9.0.x does not build against FFmpeg 9.1, which a fresh vcpkg
+clone installs (bindgen fails on `libavutil/hwcontext_cuda.h`: `unknown type name 'CUarray'`). So `vcpkg.json`
+sets a `builtin-baseline` (the vcpkg commit every other port is taken from) and overrides `ffmpeg` to the
+port **9.0.2#4** used by the releases. vcpkg needs its full history for this, so unshallow the clone once:
 
 ```powershell
-git -C C:\vcpkg fetch --unshallow --filter=blob:none        # once: the clone above is shallow
-New-Item -ItemType Directory -Force C:\vcpkg-overlay\ffmpeg | Out-Null
-git -C C:\vcpkg archive fa1384deae5927f1edd5f06631b1db355235a97b | tar -x -C C:\vcpkg-overlay\ffmpeg
-# then add to the install command:  --overlay-ports=C:\vcpkg-overlay\ffmpeg
+git -C C:\vcpkg fetch --unshallow --filter=blob:none
 ```
 
-(`fa1384de...` is the `git-tree` of `ffmpeg` 9.0.2 port-version 4 in `C:\vcpkg\versions\f-\ffmpeg.json`.)
+To move to a newer FFmpeg, update `ffmpeg-next` first, then the override and the baseline together.
 
 ## Linux (Debian/Ubuntu)
 
